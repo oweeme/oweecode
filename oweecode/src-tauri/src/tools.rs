@@ -100,7 +100,6 @@ const SKIP_DIRS: &[&str] = &[
     "coverage",
     ".output",
     "vendor",
-    "src-tauri",
     "__pycache__",
     "venv",
     ".venv",
@@ -235,12 +234,12 @@ fn kind_of(rel: &str, ext: &str) -> &'static str {
     }
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+fn walk(dir: &Path, out: &mut Vec<PathBuf>, max: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for e in rd.flatten() {
-        if out.len() >= MAX_FILES {
+        if out.len() >= max {
             return;
         }
         let p = e.path();
@@ -249,7 +248,11 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
                 continue;
             }
-            walk(&p, out);
+            // Tauri's generated Android/iOS projects and schemas
+            if name == "gen" && dir.file_name().map(|d| d == "src-tauri").unwrap_or(false) {
+                continue;
+            }
+            walk(&p, out, max);
         } else if p
             .extension()
             .and_then(|x| x.to_str())
@@ -659,10 +662,15 @@ fn re(p: &str) -> regex::Regex {
 /// JS/TS/Vue/Svelte, Python, PHP, Go, Rust, HTML and CSS/SCSS.
 #[tauri::command]
 pub fn scan_project_graph(root: String) -> Result<ProjectGraph, String> {
-    let root_p = Path::new(&root).canonicalize().map_err(|e| e.to_string())?;
+    scan_files_graph(&root, MAX_FILES)
+}
+
+/// The file graph with a custom file limit (the function graph reads more files).
+pub(crate) fn scan_files_graph(root: &str, max_files: usize) -> Result<ProjectGraph, String> {
+    let root_p = Path::new(root).canonicalize().map_err(|e| e.to_string())?;
     let mut files = Vec::new();
-    walk(&root_p, &mut files);
-    let truncated = files.len() >= MAX_FILES;
+    walk(&root_p, &mut files, max_files);
+    let truncated = files.len() >= max_files;
 
     let read = |n: &str| std::fs::read_to_string(root_p.join(n)).unwrap_or_default();
     let pkg = read("package.json");

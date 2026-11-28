@@ -54,9 +54,10 @@ function restoreNames(out: string): string {
 
 const slug = (s: string) => (s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'campo')
 
-// GrapesJS turns <video>/<audio>/<iframe>… into media components and adds attributes (controls, allowfullscreen…).
+// GrapesJS turns <video>/<audio>/<iframe>… into media components and adds attributes (controls, allowfullscreen…),
+// and its forms plugin rebuilds a native <button>/<select> from its traits (a button's icons and {{ }} became "Send").
 // Carry them as inert boxes so the file keeps exactly what it had.
-const MEDIA_TAGS = 'video,audio,iframe,object,embed'
+const MEDIA_TAGS = 'video,audio,iframe,object,embed,button:not([data-q]),select:not([data-q])'
 function boxMedia(root: Element) {
   for (const el of Array.from(root.querySelectorAll(MEDIA_TAGS))) {
     const box = el.ownerDocument.createElement('div')
@@ -67,11 +68,33 @@ function boxMedia(root: Element) {
   }
 }
 function unboxMedia(root: Element) {
-  for (const box of Array.from(root.querySelectorAll('[data-owee-tag]'))) {
+  for (const box of Array.from(root.querySelectorAll('[data-owee-tag]:not([data-owee-tag="template"])'))) {
     const el = box.ownerDocument.createElement(box.getAttribute('data-owee-tag')!)
     for (const a of Array.from(box.attributes)) if (a.name !== 'data-owee-tag') el.setAttribute(a.name, a.value)
     while (box.firstChild) el.appendChild(box.firstChild)
     box.replaceWith(el)
+  }
+}
+
+// <template v-if> / <template #slot>: the HTML parser puts their children in `template.content`, where neither the
+// canvas (GrapesJS) nor querySelectorAll can see them, so a page built with them lost everything inside.
+// They travel as <div data-owee-tag="template"> boxes and become <template> again when written back.
+function boxTemplates(root: Element) {
+  for (let t = root.querySelector('template'); t; t = root.querySelector('template')) {
+    const box = t.ownerDocument.createElement('div')
+    for (const a of Array.from(t.attributes)) box.setAttribute(a.name, a.value)
+    box.setAttribute('data-owee-tag', 'template')
+    box.append(...Array.from((t as HTMLTemplateElement).content.childNodes))
+    t.replaceWith(box)
+  }
+}
+function unboxTemplates(root: Element) {
+  // innermost first: an outer box would move the inner ones into a template's content, out of reach
+  for (const box of Array.from(root.querySelectorAll('[data-owee-tag="template"]')).reverse()) {
+    const t = box.ownerDocument.createElement('template')
+    for (const a of Array.from(box.attributes)) if (a.name !== 'data-owee-tag') t.setAttribute(a.name, a.value)
+    t.content.append(...Array.from(box.childNodes))
+    box.replaceWith(t)
   }
 }
 
@@ -100,7 +123,7 @@ export function htmlToQuasar(html: string): { template: string; form: Record<str
     }
     const text = (el.textContent ?? '').trim()
     if (spec.container) while (el.firstChild) q.appendChild(el.firstChild)
-    else if (spec.label === 'text' && text) {
+    else if (spec.label === 'text' && text && !q.hasAttribute(':label') && !q.hasAttribute('v-bind:label')) {
       if (tag === 'q-badge' || tag === 'q-chip' || tag === 'q-toolbar-title') q.textContent = text
       else q.setAttribute('label', text)
     }
@@ -133,6 +156,7 @@ export function htmlToQuasar(html: string): { template: string; form: Record<str
     if (!el) break
     convert(el)
   }
+  unboxTemplates(doc.body)
   return { template: serialize(doc.body), form }
 }
 
@@ -142,7 +166,11 @@ function serialize(body: HTMLElement): string {
   out = out.replace(/ ([^\s="'<>\/]+)=""/g, ' $1')   // also @events and #slots, not only plain names
   // the HTML serializer escapes > < & inside attribute values; Vue expressions read better (and diff cleaner) as written
   out = out.replace(/(\s[:@#\w.\-]+=")([^"]*)"/g, (_m, a, v) => `${a}${v.replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&')}"`)
+  // same for {{ interpolations }} in text: `{{ n > 99 ? '99+' : n }}` must not become `n &gt; 99`
+  out = out.replace(/\{\{[\s\S]*?\}\}/g, m => m.replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&').replace(/&nbsp;/g, '\u00a0'))
   out = out.replace(/<(q-(?:separator|linear-progress|input|select|slider|checkbox|toggle|btn))([^>]*)><\/\1>/g, '<$1$2 />')
+  // empty components (<KAvatar />, <q-icon />, <router-view />) as they are usually written
+  out = out.replace(/<([A-Z][\w.]*|[a-z][\w]*-[\w.-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)><\/\1>/g, '<$1$2 />')
   return out
 }
 
@@ -152,6 +180,8 @@ export function quasarToHtml(template: string): string {
   const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr'])
   const expanded = template.replace(/<([A-Za-z][\w.-]*)((?:"[^"]*"|'[^']*'|[^>"'])*?)\s*\/>/g, (_m, tag: string, attrs: string) => (VOID.has(tag.toLowerCase()) ? `<${tag}${attrs}>` : `<${tag}${attrs}></${tag}>`))
   const doc = new DOMParser().parseFromString(`<body>${protectNames(expanded)}</body>`, 'text/html')
+  boxTemplates(doc.body)
+  boxMedia(doc.body)   // before the Quasar fakes are made: a q-btn becomes a <button> that must stay one
   let guard = 0
   while (guard++ < 500) {
     const el = Array.from(doc.body.querySelectorAll('*')).find(e => SPECS[e.tagName.toLowerCase()] && (SPECS[e.tagName.toLowerCase()].container || e.children.length === 0))
@@ -177,10 +207,12 @@ export function quasarToHtml(template: string): string {
     if (tag === 'q-slider') { f.setAttribute('data-qa-min', el.getAttribute(':min') ?? '0'); f.setAttribute('data-qa-max', el.getAttribute(':max') ?? '100') }
     if (tag === 'q-linear-progress') f.setAttribute('data-qa-value', el.getAttribute(':value') ?? '0.5')
     if (spec.container) while (el.firstChild) f.appendChild(el.firstChild)
-    else if (spec.label === 'text') f.textContent = el.getAttribute('label') ?? el.textContent ?? ''
+    else if (spec.label === 'text') {
+      const dyn = el.getAttribute(':label') ?? el.getAttribute('v-bind:label')
+      f.textContent = el.getAttribute('label') ?? (dyn ? `{{ ${dyn} }}` : el.textContent ?? '')
+    }
     el.replaceWith(f)
   }
-  boxMedia(doc.body)
   return doc.body.innerHTML
 }
 
@@ -247,6 +279,73 @@ export const QUASAR_BLOCKS: { id: string; label: string; category: string; conte
   { id: 'q-separator', label: 'Separador (q-separator)', category: 'Quasar · Datos', content: '<hr data-q="q-separator" class="qf-separator">' },
 ]
 
+// ── Pretty printing ──
+// The canvas hands back the whole page on one line; written like that the file became unreadable (and every save
+// rewrote all of it). One element per line, indented; short elements stay on one line. Vue's whitespace handling
+// ("condense") drops the line breaks between elements, so the page renders the same.
+const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr'])
+const RAW_TAGS = new Set(['pre', 'textarea', 'script', 'style'])
+interface FNode { kind: 'el' | 'text' | 'comment'; tag?: string; open?: string; close?: string; text?: string; children: FNode[]; raw?: string }
+
+export function formatTemplate(src: string, indent = 4, width = 110): string {
+  const tokenRe = /<!--[\s\S]*?-->|<\/?[A-Za-z][\w.:-]*(?:"[^"]*"|'[^']*'|[^'">])*?\/?>/g
+  const root: FNode = { kind: 'el', children: [] }
+  const stack: FNode[] = [root]
+  let last = 0
+  const pushText = (t: string) => {
+    const x = t.replace(/\s+/g, ' ')
+    if (x) stack[stack.length - 1].children.push({ kind: 'text', text: x, children: [] })
+  }
+  for (let m = tokenRe.exec(src); m; m = tokenRe.exec(src)) {
+    pushText(src.slice(last, m.index))
+    last = m.index + m[0].length
+    const tok = m[0]
+    const top = stack[stack.length - 1]
+    if (tok.startsWith('<!--')) { top.children.push({ kind: 'comment', text: tok, children: [] }); continue }
+    const tag = tok.match(/^<\/?([A-Za-z][\w.:-]*)/)![1]
+    if (tok.startsWith('</')) {
+      // close the matching element (tolerates stray closes)
+      for (let i = stack.length - 1; i > 0; i--) if (stack[i].tag === tag) { stack[i].close = tok; stack.length = i; break }
+      continue
+    }
+    const node: FNode = { kind: 'el', tag, open: tok, children: [] }
+    top.children.push(node)
+    if (tok.endsWith('/>') || VOID_TAGS.has(tag.toLowerCase())) continue
+    if (RAW_TAGS.has(tag.toLowerCase())) {
+      const end = src.indexOf(`</${tag}>`, last)
+      const stop = end < 0 ? src.length : end
+      node.raw = src.slice(last, stop); node.close = `</${tag}>`
+      last = end < 0 ? src.length : end + tag.length + 3
+      tokenRe.lastIndex = last
+      continue
+    }
+    stack.push(node)
+  }
+  pushText(src.slice(last))
+  const inline = (n: FNode): string => {
+    if (n.kind !== 'el') return n.text!
+    if (n.raw !== undefined) return `${n.open}${n.raw}${n.close}`
+    if (!n.close && n.children.length === 0) return n.open!
+    const parts = n.children.map(inline)
+    if (n.children[0]?.kind === 'text') parts[0] = parts[0].trimStart()
+    if (n.children[n.children.length - 1]?.kind === 'text') parts[parts.length - 1] = parts[parts.length - 1].trimEnd()
+    return `${n.open}${parts.join('')}${n.close ?? `</${n.tag}>`}`
+  }
+  const out: string[] = []
+  const render = (n: FNode, depth: number) => {
+    const pad = ' '.repeat(indent + depth * 2)
+    if (n.kind !== 'el') { const x = n.text!.trim(); if (x) out.push(pad + x); return }
+    const one = inline(n)
+    const hasBlockChild = n.children.filter(c => c.kind === 'el').length > 1
+    if (n.raw !== undefined || n.children.length === 0 || (!hasBlockChild && pad.length + one.length <= width)) { out.push(pad + one); return }
+    out.push(pad + n.open)
+    for (const c of n.children) render(c, depth + 1)
+    out.push(pad + (n.close ?? `</${n.tag}>`))
+  }
+  for (const c of root.children) render(c, 0)
+  return out.join('\n')
+}
+
 // ── whole-file helpers: an existing page's root <q-page> (or any single root) is kept aside so the canvas only holds its content ──
 export function templateToCanvas(inner: string): { html: string; wrapperOpen: string | null; wrapperTag: string | null } {
   const t = inner.trim()
@@ -256,5 +355,6 @@ export function templateToCanvas(inner: string): { html: string; wrapperOpen: st
 }
 export function canvasToTemplate(html: string, wrapperOpen: string | null, wrapperTag: string | null): { template: string; form: Record<string, string> } {
   const { template, form } = htmlToQuasar(html)
-  return { template: wrapperOpen ? `  ${wrapperOpen}\n${template}\n  </${wrapperTag}>` : template, form }
+  const body = formatTemplate(template, wrapperOpen ? 4 : 2)
+  return { template: wrapperOpen ? `  ${wrapperOpen}\n${body}\n  </${wrapperTag}>` : body, form }
 }

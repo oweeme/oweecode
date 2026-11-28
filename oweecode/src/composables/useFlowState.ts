@@ -3,11 +3,12 @@
 import { reactive } from 'vue'
 import type { Dialect } from './flowSeed'
 import type { CodeLang } from './flowCodegen'
+import type { CodeAround, CodeEntry, CodeSummary } from './codeGraph'
 
 export interface LogLine { level: 'info' | 'ok' | 'err'; text: string }
 
 export const flowState = reactive({
-  mode: 'flow' as 'flow' | 'map',
+  mode: 'flow' as 'flow' | 'map' | 'code',
   nodes: [] as any[],
   edges: [] as any[],
   flowName: 'mi-flujo',
@@ -37,4 +38,15 @@ export const flowState = reactive({
   isoDepth: 1,
   // DB block execution
   dbConnId: '',
+  // "Functions & calls": the graph itself lives in Rust (codegraph.rs), this is what is on screen
+  codeRoot: '',
+  codeSummary: null as CodeSummary | null,
+  codeEntry: null as CodeEntry | null,
+  codeCenter: null as number | null,
+  codeAround: null as CodeAround | null,
+  codeDepthIn: 1,
+  codeDepthOut: 2,
+  codeOnlySure: false,
+  codeExplain: '',
+  codeSideW: 420,
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildQuasarSfc, parseQuasarSfc, quasarToHtml, htmlToQuasar, templateToCanvas, canvasToTemplate } from '../src/composables/quasarConvert'
+import { buildQuasarSfc, parseQuasarSfc, quasarToHtml, htmlToQuasar, templateToCanvas, canvasToTemplate, formatTemplate } from '../src/composables/quasarConvert'
 import { splitVueSfc, joinVueSfc, splitHtml, joinHtml } from '../src/composables/designFile'
 
 describe('Quasar <-> canvas', () => {
@@ -53,3 +53,61 @@ describe('writing back into an existing file', () => {
     expect(out).toContain('.a{color:blue}')
   })
 })
+
+describe('<template> blocks in an existing page', () => {
+  const page = `<q-page class="k-page"><div v-if="loading" class="sk" /><template v-else-if="negocio"><header class="head"><h1>{{ negocio.nombre }}</h1><q-btn :label="t('x')" @click="go" /></header><template v-if="tab === 'a'"><p>A {{ n }}</p></template></template><q-input v-model="v"><template #prepend><q-icon name="x" /></template></q-input></q-page>`
+  it('reaches the canvas as plain boxes (no <template>, which the canvas would empty)', () => {
+    const { html } = templateToCanvas(page)
+    expect(html).not.toContain('<template')
+    expect(html).toContain('data-owee-tag="template"')
+    expect(html).toContain('data-q="q-btn"')   // Quasar parts inside a template are converted too
+  })
+  it('comes back with every branch and slot', () => {
+    const c = templateToCanvas(page)
+    const back = canvasToTemplate(c.html, c.wrapperOpen, c.wrapperTag).template
+    for (const frag of ['<template v-else-if="negocio">', '<h1>{{ negocio.nombre }}</h1>', `<template v-if="tab === 'a'"><p>A {{ n }}</p></template>`, '<q-btn', '@click="go"', '<template #prepend><q-icon name="x"', 'v-if="loading"']) expect(back).toContain(frag)
+    expect(back).not.toContain('data-owee-tag')
+  })
+})
+
+describe('formatTemplate', () => {
+  it('puts one element per line, indented, and keeps short ones inline', () => {
+    const out = formatTemplate(`<div class="a"><h1>{{ titulo }}</h1><p v-if="x > 1">hola <b>mundo</b></p><q-btn label="ok" @click="go" /><template v-if="a"><span>1</span><span>2</span></template></div>`, 2)
+    expect(out.split('\n')).toEqual([
+      '  <div class="a">',
+      '    <h1>{{ titulo }}</h1>',
+      '    <p v-if="x > 1">hola <b>mundo</b></p>',
+      '    <q-btn label="ok" @click="go" />',
+      '    <template v-if="a">',
+      '      <span>1</span>',
+      '      <span>2</span>',
+      '    </template>',
+      '  </div>',
+    ])
+  })
+  it('leaves <pre> content and comments alone', () => {
+    const out = formatTemplate('<section><!-- nota --><pre>  a\n   b</pre></section>', 0, 10)
+    expect(out).toContain('<!-- nota -->')
+    expect(out).toContain('<pre>  a\n   b</pre>')
+  })
+})
+
+describe('what GrapesJS would rebuild', () => {
+  it('keeps native buttons and selects with their content, and dynamic q-btn labels', () => {
+    const page = `<button v-for="x in tabs" :key="x.id" type="button" @click="go(x)"><q-icon :name="x.icon" /> {{ t(x.id) }}</button><select v-model="s"><option value="1">Uno</option></select><q-btn flat :label="t('retry')" @click="load" /><KAvatar :name="n" />`
+    const c = templateToCanvas(page)
+    expect(c.html).not.toMatch(/<button(?![^>]*data-q)/)   // only Quasar fakes are buttons on the canvas
+    expect(c.html).toContain("{{ t('retry') }}")          // the canvas shows the bound label
+    const back = canvasToTemplate(c.html, null, null).template
+    for (const frag of ['<button v-for="x in tabs" :key="x.id" type="button" @click="go(x)">', '<q-icon :name="x.icon" />', '{{ t(x.id) }}', '<option value="1">Uno</option>', `<q-btn flat :label="t('retry')" @click="load" />`, '<KAvatar :name="n" />']) expect(back).toContain(frag)
+    expect(back).not.toContain('label="{{')
+  })
+})
+
+it('keeps comparison operators inside {{ }} as written', () => {
+  const c = templateToCanvas(`<span v-if="p.n">{{ p.n > 99 ? '99+' : p.n }}</span><b>{{ a < b && c }}</b>`)
+  const back = canvasToTemplate(c.html, null, null).template
+  expect(back).toContain(`{{ p.n > 99 ? '99+' : p.n }}`)
+  expect(back).toContain('{{ a < b && c }}')
+})
+

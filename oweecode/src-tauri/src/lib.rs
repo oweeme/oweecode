@@ -34,6 +34,7 @@ mod redis_db;
 mod remote;
 mod secrets;
 mod tools;
+mod codegraph;
 mod util;
 
 use agent::*;
@@ -226,6 +227,10 @@ pub fn run() {
             secret_get,
             secret_delete,
             scan_project_graph,
+            codegraph::scan_code_graph,
+            codegraph::code_graph_search,
+            codegraph::code_graph_around,
+            codegraph::code_graph_entry,
             flow_run_command,
             detect_mobile_project,
             project_doctor,

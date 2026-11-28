@@ -32,7 +32,7 @@ export interface Risk { level: 'ok' | 'info'; reasons: string[] }
 export function analyzeTemplate(inner: string): Risk {
   const reasons: string[] = []
   const logic = (inner.match(/\sv-(for|if|else-if|else|show)\b/g) ?? []).length
-  if (logic) reasons.push(`${logic} v-if/v-for/v-show: el lienzo muestra todas las ramas a la vez (en el archivo quedan igual)`)
+  if (logic) reasons.push(`${logic} v-if/v-for/v-show: el lienzo muestra una rama de cada v-if (elige cuál seleccionando un elemento, o «Ramas: todas»); en el archivo quedan igual`)
   return { level: reasons.length ? 'info' : 'ok', reasons }
 }
 

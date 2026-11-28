@@ -40,6 +40,7 @@ export interface Tab {
   // browser tab extras
   browserUrl?: string
   browserDevice?: string
+  designFile?: string   // design tab: the .vue/.html it has open
 }
 
 interface EditorState {
@@ -50,6 +51,8 @@ interface EditorState {
   cursorCol: number
   selectedText: string
   lspStatus: 'idle' | 'starting' | 'ready' | 'error'
+  // line to show once the file is in the editor (search results, Flows "open at line")
+  pendingLine: { path: string; line: number } | null
 }
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'bmp', 'avif'])
@@ -62,9 +65,10 @@ const state = reactive<EditorState>({
   cursorCol: 1,
   selectedText: '',
   lspStatus: 'idle',
+  pendingLine: null,
 })
 
-function detectLanguage(filename: string): string {
+export function detectLanguage(filename: string): string {
   // Exact filename matches for dotfiles and well-known config files
   const exactMap: Record<string, string> = {
     '.htaccess': 'apache', '.env': 'shell', '.envrc': 'shell',
@@ -117,7 +121,8 @@ export function useEditorStore() {
     state.rootPath = p
   }
 
-  async function openFile(path: string, _line?: number) {
+  async function openFile(path: string, line?: number) {
+    if (line && line > 0) state.pendingLine = { path, line }
     const existing = state.tabs.find(t => t.path === path)
     if (existing) { state.activeTabPath = path; return }
 
@@ -149,7 +154,7 @@ export function useEditorStore() {
     if (tab.type === 'api' || tab.type === 'database' || tab.type === 'ftp' || tab.type === 'redis' || tab.type === 'cli' || tab.type === 'git-diff' || tab.type === 'er-diagram' || tab.type === 'container-logs' || tab.type === 'browser' || tab.type === 'design' || tab.type === 'flow' || tab.type === 'agent') return
     await invoke('save_file', { path, content: tab.content })
     tab.modified = false
-    window.dispatchEvent(new CustomEvent('file-saved'))
+    window.dispatchEvent(new CustomEvent('file-saved', { detail: { path, content: tab.content } }))
   }
 
   async function saveActiveFile() {
@@ -301,14 +306,19 @@ export function useEditorStore() {
   // Each call opens a fresh independent design canvas — same reasoning as
   // openBrowserTab, you might be maquetando two different pages at once.
   let designTabCounter = 0
-  function openDesignTab() {
-    const id = crypto.randomUUID()
-    const path = `design://${id}`
+  // A design tab per file (opening the same file again goes back to its tab); without a file, a new blank one.
+  // The tabs stay mounted (EditorArea), so the canvas keeps its state while another tab is in front.
+  function openDesignTab(file?: string) {
+    if (file) {
+      const open = state.tabs.find(t => t.type === 'design' && t.designFile === file)
+      if (open) { state.activeTabPath = open.path; return }
+    }
+    const path = `design://${crypto.randomUUID()}`
     designTabCounter++
     state.tabs.push({
-      path, name: `${designTabCounter > 1 ? `Diseño ${designTabCounter}` : 'Diseño'}`,
+      path, name: file ? `🎨 ${file.split('/').pop()}` : `${designTabCounter > 1 ? `Diseño ${designTabCounter}` : 'Diseño'}`,
       content: '', modified: false, language: 'text',
-      type: 'design',
+      type: 'design', designFile: file,
     })
     state.activeTabPath = path
   }

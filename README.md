@@ -146,6 +146,25 @@ Un agente con acceso real al proyecto, corriendo 100% en tu máquina — pensado
 - **Capturas:** Ctrl+V, arrastrar o elegir; se comprimen a menos de 300 KB. Oweeme guarda las imágenes del chat 30 días
 - **Tareas del proyecto:** ver, comentar y mover tareas del tablero de Oweeme; la rama (`bella-7-…`) indica en qué tarea trabajas y los commits se enlazan a ella
 
+### 🔀 Flujos: funciones y llamadas
+- **Quién llama a quién en todo el proyecto:** funciones, métodos, clases y archivos de PHP, JavaScript/TypeScript (Vue, React, Svelte, HTML), Go, Python y Rust, leídos con tree-sitter (sin ejecutar nada, todo en tu equipo)
+- **Del frontend al backend:** une `fetch`, `axios`, `http.post`, `$.ajax`, `<form action>` y tus propios wrappers (`api('POST', '/x')`) con su ruta (`Router::post`, Laravel, Express, gin/chi/echo/net-http, Flask, FastAPI, Django, axum, actix, Next.js) y su controlador; `invoke('cmd')` con su `#[tauri::command]`; `include`/`require` de PHP
+- **Buscador:** escribe `login`, `POST /api/login`, `AuthController::login` o un archivo y ves la cadena: quién la llama a la izquierda, qué llama a la derecha (1 a 4 niveles)
+- **Panel del código** con colores de sintaxis, quién la llama y qué llama, y **abrir en la línea exacta**
+- **✨ Explicar cómo funciona:** la IA que tengas configurada lee el código de la cadena y explica el flujo paso a paso, citando archivo:línea
+- Línea continua = conexión segura; punteada = adivinada solo por el nombre (se pueden ocultar). En proyectos con módulos copiados, elige el más cercano por carpeta
+
+### 🎨 Diseño visual de páginas Vue/Quasar y HTML
+- Abre un `.vue` o `.html` existente, edítalo visualmente y **guárdalo en el mismo archivo** (se deja una copia `.owee.bak`); el template se guarda ordenado, una etiqueta por línea
+- **Una pestaña por archivo** que conserva su estado al cambiar de pestaña; los componentes (`<HiloChat>`) se abren en su propia pestaña con **↪**
+- **Panel </> Código:** el archivo tal como se guardará, en el editor de OweeCode, sincronizado en los dos sentidos con el lienzo; al seleccionar un elemento salta a su línea
+- **Ramas `v-if`:** el lienzo muestra una rama de cada `v-if / v-else-if / v-else` y eliges cuál (cargando, error, vacío, con datos)
+- **🌐 Textos reales:** lee tus traducciones de vue-i18n y muestra «Elige una conversación» en lugar de `{{ t('reka.pick') }}`
+- **Componentes propios** como cajas con su nombre y props
+- **▶ Vista previa real:** tu app corriendo (`quasar dev`, `vite`…) al lado del lienzo, recargada al guardar
+- **ƒ → Flujos:** desde un botón con `@click="cargarLista"`, ve su cadena hasta el backend
+- Si el archivo cambia en el editor o en el disco, el diseño se recarga (o te avisa si tienes cambios sin guardar)
+
 ### ⚡ Cliente API REST
 - Constructor de peticiones HTTP (GET, POST, PUT, DELETE, PATCH)
 - Headers, params, body (JSON, form-data, raw)
@@ -278,6 +297,25 @@ chmod +x OweeCode_*.AppImage
 3. Selecciona método (GET, POST, PUT…) e ingresa la URL
 4. Agrega headers, params o body según necesites
 5. Clic en **Enviar** — la respuesta aparece en el panel inferior
+
+### Ver qué llama una función (Flujos → Funciones y llamadas)
+
+1. Abre la carpeta del proyecto y la pestaña **Flujos**
+2. Pulsa **Funciones y llamadas** (la primera vez analiza el proyecto: unos segundos)
+3. Escribe en el buscador, por ejemplo `login`, y elige la función, la ruta o el archivo; o elige una ruta de **Puntos de entrada**
+4. A la izquierda ves quién la llama y a la derecha qué llama; **doble clic** en una caja la pone en el centro y **clic** muestra su código
+5. **Abrir en la línea** lleva al editor; **✨ Explicar cómo funciona** pide a la IA que explique la cadena
+6. Si cambiaste mucho código, pulsa **↻ Reanalizar**
+
+### Diseñar una página Vue/Quasar existente
+
+1. En **Flujos → Mapa del proyecto**, selecciona el archivo `.vue` y pulsa **Abrir en Diseño** (se abre su pestaña 🎨)
+2. Selecciona un elemento: si es parte de un `v-if`, la barra **Rama visible** permite elegir qué estado ver; si es un componente, **↪** lo abre en otra pestaña; si tiene `@click`, **ƒ … ↗** muestra su cadena en Flujos
+3. **</> Código** muestra el archivo que se guardará; edítalo y pulsa **Aplicar al diseño** (Ctrl+Enter)
+4. **▶ Vista previa** muestra tu app real; si tu servidor de desarrollo no está corriendo, el panel te sugiere cómo arrancarlo
+5. **Guardar en el archivo** escribe el `.vue` (con copia `.owee.bak`) y actualiza la pestaña de código de ese archivo si está abierta
+
+> El lienzo no ejecuta Vue: los `v-for` se ven una vez y las expresiones `{{ }}` que no son traducciones se muestran tal cual. Para ver el resultado real usa **▶ Vista previa**.
 
 ---
 

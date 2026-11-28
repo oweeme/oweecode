@@ -24,5 +24,14 @@ export const MAP_KINDS: BlockKind[] = [
   { key: 'asset',      label: 'Estilos',        icon: '◌', color: '#a3e635' },
   { key: 'module',     label: 'Otros',          icon: '·', color: '#64748b' },
 ]
-export const ALL_KINDS = [...FLOW_KINDS, ...MAP_KINDS]
+// "Functions & calls" view (functions reuse the flow's `function` kind)
+export const CODE_KINDS: BlockKind[] = [
+  { key: 'method',   label: 'Método',           icon: '◆', color: '#14b8a6' },
+  { key: 'class',    label: 'Clase',            icon: '◧', color: '#8b5cf6' },
+  { key: 'file',     label: 'Archivo',          icon: '▣', color: '#64748b' },
+  { key: 'route',    label: 'Ruta del backend', icon: '⇢', color: '#e5a50a' },
+  { key: 'endpoint', label: 'API externa',      icon: '🌐', color: '#ec4899' },
+  { key: 'handler',  label: 'Manejador',        icon: 'λ', color: '#f97316' },
+]
+export const ALL_KINDS = [...FLOW_KINDS, ...MAP_KINDS, ...CODE_KINDS]
 export const kindInfo = (k: string) => ALL_KINDS.find(x => x.key === k) ?? FLOW_KINDS[1]

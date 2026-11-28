@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, nextTick, onBeforeUnmount, onMounted } from 'vue'
+import { ref, reactive, computed, nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { open as openDialog, save as saveDialog, ask } from '@tauri-apps/plugin-dialog'
 import grapesjs, { type Editor } from 'grapesjs'
@@ -21,6 +21,10 @@ import { buildQuasarSfc, parseQuasarSfc, QUASAR_BLOCKS, QUASAR_CANVAS_CSS, templ
 import { designRequest } from '../composables/designRequest'
 import { splitVueSfc, joinVueSfc, analyzeTemplate, splitHtml, joinHtml, type VueParts } from '../composables/designFile'
 import { useEditorStore } from '../composables/useEditorStore'
+import CodeViewer from './CodeViewer.vue'
+import BrowserView from './BrowserView.vue'
+import { flowRequest } from '../composables/flowRequest'
+import { eventHandlers, componentImport, componentLabel, componentName, findChains, i18nCandidates, parseMessages, pickLocaleFile, translateText, type Chain } from '../composables/designCanvas'
 
 type DesignFormat = 'html' | 'vue'
 
@@ -164,7 +168,9 @@ function registerCustomBlocks(ed: Editor, format: DesignFormat) {
   }
 }
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+// Each design tab is its own DesignView, kept mounted while other tabs are in front (see EditorArea)
+const props = withDefaults(defineProps<{ tabPath?: string; initialFile?: string; active?: boolean }>(), { tabPath: '', initialFile: '', active: true })
 const store = useEditorStore()
 
 type Mode = 'start' | 'map' | 'editor' | 'native'
@@ -357,6 +363,9 @@ async function mountEditor(html: string, css: string, format: DesignFormat) {
     // JS-simulated drag works everywhere, so we opt out of the native one.
     nativeDnD: false,
     plugins: [presetWebpage, pluginForms],
+    // the default shortcuts listen on the whole window: with several design tabs (hidden ones too) and the code
+    // editor, Delete or Ctrl+Z typed elsewhere would act on a canvas. They are added back below, guarded.
+    keymaps: { defaults: {} },
     canvas: format === 'html' ? { styles: [DAISYUI_CSS_URL] } : {},
     blockManager: {
       // Click-to-insert is more practical than drag for most users, and
@@ -376,6 +385,311 @@ async function mountEditor(html: string, css: string, format: DesignFormat) {
   }
   editor.setStyle(`${BASE_BLOCK_CSS}\n${css}`)
   if (html) editor.setComponents(html)
+  // the "</>" button shows the file in OweeCode's own editor (side panel) instead of GrapesJS's code modal
+  const showCode = { run: (_ed: Editor, sender: any) => { sender?.set?.('active', false); toggleCode() } }
+  editor.Commands.add('export-template', showCode)
+  editor.Commands.add('core:open-code', showCode)
+  editor.on('update', scheduleCodeSync)
+  editor.on('component:selected', locateSelected)
+  addGuardedKeymaps(editor)
+  // what the canvas shows of a Vue page: one branch per v-if chain, real texts instead of {{ t('key') }}
+  editor.on('load', () => {
+    const doc = editor?.Canvas.getDocument()
+    if (doc) { const st = doc.createElement('style'); st.textContent = COMPONENT_BOX_CSS; doc.head.appendChild(st) }
+    resetDirty()
+    applyCanvasView()
+  })
+  editor.on('update', scheduleView)
+  editor.on('component:add', scheduleView)
+  editor.on('component:selected', () => { updateChainBar(); updateCompOpen() })
+  editor.on('component:deselected', () => { updateChainBar(); updateCompOpen() })
+  editor.on('rte:enable', (view: any) => restoreTexts(view?.el))
+  editor.on('rte:disable', scheduleView)
+  if (codeOpen.value) { codeDirty.value = false; setTimeout(syncCode, 300) }
+}
+
+// Shortcuts only for the visible design tab, and never while typing in an input or the code editor
+function typingElsewhere(): boolean {
+  const a = document.activeElement as HTMLElement | null
+  return !!a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT' || a.isContentEditable)
+}
+function addGuardedKeymaps(ed: Editor) {
+  const keys: [string, string][] = [
+    ['core:undo', '⌘+z, ctrl+z'], ['core:redo', '⌘+shift+z, ctrl+shift+z'],
+    ['core:copy', '⌘+c, ctrl+c'], ['core:paste', '⌘+v, ctrl+v'],
+    ['core:component-delete', 'backspace, delete'],
+  ]
+  for (const [cmd, k] of keys) ed.Keymaps.add(cmd, k, (e: Editor) => { if (props.active && !typingElsewhere() && !e.getEditing()) e.runCommand(cmd) })
+}
+
+// ── Canvas view of a Vue page (display only: the model, and so the file, never changes) ─────
+const branchAll = ref(false)
+const branchSel = reactive<Record<string, number>>({})     // chain head (component cid) -> visible branch
+const chainBar = ref<{ key: string; labels: string[]; active: number } | null>(null)
+let chainNow: Chain | null = null
+const i18nMsgs = ref<Map<string, string> | null>(null)
+const i18nFile = ref('')
+const showTexts = ref(localStorage.getItem('design_i18n') !== '0')
+const changedTexts = new Map<Text, string>()   // text node -> its original {{ t('…') }}
+let viewTimer = 0
+
+// a project component (<HiloChat>) has nothing to draw on the canvas: a labelled box stands for it
+const COMPONENT_BOX_CSS = `[data-owee-comp]{display:block;min-height:40px;margin:4px 0;padding:22px 10px 8px;border:1.5px dashed #8b5cf6;border-radius:6px;background:rgba(139,92,246,.06);position:relative;box-sizing:border-box}
+[data-owee-comp]::before{content:attr(data-owee-comp);position:absolute;top:4px;left:8px;right:8px;font:11px/1.3 ui-monospace,monospace;color:#7c3aed;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+[data-owee-small]{display:inline-flex;align-items:center;min-height:0;margin:0 2px;padding:1px 6px;border-radius:4px;vertical-align:middle;max-width:100%}
+[data-owee-small]::before{position:static;font-size:10px}`
+function markComponents() {
+  const doc = editor?.Canvas.getDocument()
+  if (!doc?.body) return
+  for (const el of Array.from(doc.body.querySelectorAll('*'))) {
+    const name = componentName(el)
+    if (!name) continue
+    el.setAttribute('data-owee-comp', componentLabel(el, name))
+    // Quasar parts the canvas cannot draw (q-icon, q-avatar…): a small inline tag, not a block
+    if (/^q-/.test(name)) el.setAttribute('data-owee-small', '')
+  }
+}
+// "Open HiloChat.vue": go into a component and come back
+const compOpen = ref<{ name: string; path: string } | null>(null)
+const selHandlers = ref<{ event: string; fn: string }[]>([])
+function updateCompOpen() {
+  const sess = fileSession.value
+  const selected = editor?.getSelected()
+  selHandlers.value = sess?.kind === 'vue' && selected ? eventHandlers(selected.getAttributes?.() ?? {}) : []
+  const el = selected?.getEl?.() as Element | undefined
+  const name = el ? componentName(el) : ''
+  const path = name && sess ? componentImport(sess.original, sess.path, name) : ''
+  compOpen.value = path ? { name, path } : null
+}
+// "ƒ guardar → Flujos": the call chain of the function an event of the selected element calls
+function showInFlows(fn: string) {
+  const sess = fileSession.value
+  if (!sess) return
+  flowRequest.symbol = { name: fn, file: sess.path }
+  store.openFlowTab()
+}
+
+// a component opens in its own design tab: the page stays as it is in its tab
+function openComponent() {
+  if (compOpen.value) store.openDesignTab(compOpen.value.path)
+}
+
+// loading the file is not a change of the user
+function resetDirty() { (editor as any)?.getModel?.()?.set?.('changesCount', 0) }
+
+function scheduleView() { clearTimeout(viewTimer); viewTimer = window.setTimeout(applyCanvasView, 150) }
+function applyCanvasView() {
+  if (!editor) return
+  for (const ch of findChains(editor.getWrapper())) {
+    const act = Math.min(branchSel[ch.head.cid] ?? ch.items.length - 1, ch.items.length - 1)   // default: the last one, usually the page with data
+    ch.items.forEach((c, i) => { const el = c.getEl?.() as HTMLElement | undefined; if (el) el.style.display = branchAll.value || i === act ? '' : 'none' })
+  }
+  markComponents()
+  applyTexts()
+  updateChainBar()
+  updateCompOpen()
+}
+function applyTexts() {
+  const doc = editor?.Canvas.getDocument()
+  if (!doc?.body) return
+  if (!showTexts.value || !i18nMsgs.value) { restoreTexts(doc.body); return }
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT)
+  for (let n = walker.nextNode() as Text | null; n; n = walker.nextNode() as Text | null) {
+    if (changedTexts.has(n)) continue
+    const tr = translateText(n.data, i18nMsgs.value)
+    if (tr !== null) { changedTexts.set(n, n.data); n.data = tr }
+  }
+}
+/** Puts the {{ t('…') }} back (before a text is edited, and when the keys are shown). */
+function restoreTexts(root?: { contains(n: Text): boolean; querySelectorAll?: (s: string) => ArrayLike<Element> }) {
+  for (const [n, orig] of changedTexts) if (!root || root.contains(n)) { n.data = orig; changedTexts.delete(n) }
+  // an edited text reads its HTML back from the canvas: no display-only marks inside it
+  if (root?.querySelectorAll) for (const el of Array.from(root.querySelectorAll('[data-owee-comp]'))) el.removeAttribute('data-owee-comp')
+}
+function toggleTexts() { showTexts.value = !showTexts.value; localStorage.setItem('design_i18n', showTexts.value ? '1' : '0'); applyCanvasView() }
+function toggleBranchAll() { branchAll.value = !branchAll.value; applyCanvasView() }
+
+function updateChainBar() {
+  const sel = editor?.getSelected()
+  chainNow = null; chainBar.value = null
+  if (!sel || !editor) return
+  const chains = findChains(editor.getWrapper())
+  for (let c: any = sel; c && !chainNow; c = c.parent?.()) chainNow = chains.find(ch => ch.items.includes(c)) ?? null
+  if (chainNow) chainBar.value = { key: chainNow.head.cid, labels: chainNow.labels, active: Math.min(branchSel[chainNow.head.cid] ?? chainNow.items.length - 1, chainNow.items.length - 1) }
+}
+function showBranch(i: number) {
+  if (!chainNow || !editor) return
+  branchSel[chainNow.head.cid] = i
+  branchAll.value = false
+  const target = chainNow.items[i]
+  applyCanvasView()
+  editor.select(target)
+}
+
+// vue-i18n messages of the project, read from its locale file (src/i18n/es/index.ts, locales/es.json…)
+async function loadI18n(filePath: string) {
+  i18nMsgs.value = null; i18nFile.value = ''; changedTexts.clear()
+  const root = store.state.rootPath && filePath.startsWith(store.state.rootPath) ? store.state.rootPath : filePath.slice(0, filePath.lastIndexOf('/'))
+  type Entry = { name: string; is_dir: boolean }
+  for (const dir of i18nCandidates(filePath, root)) {
+    let entries: Entry[]
+    try { entries = await invoke<Entry[]>('list_dir', { path: dir, showHidden: false }) } catch { continue }
+    const pick = pickLocaleFile(entries, locale.value)
+    if (!pick) continue
+    try {
+      if (!pick.dir) {
+        const m = parseMessages(await invoke<string>('open_file', { path: `${dir}/${pick.name}` }))
+        if (m.size) { i18nMsgs.value = m; i18nFile.value = `${dir}/${pick.name}`; break }
+        continue
+      }
+      // a folder per locale: index plus one file per section (`export default { red, reka }`)
+      const ldir = `${dir}/${pick.name}`
+      const inner = (await invoke<Entry[]>('list_dir', { path: ldir, showHidden: false })).filter(e => !e.is_dir && /\.(json|js|ts|mjs)$/.test(e.name))
+      const idx = inner.find(e => /^index\./.test(e.name))
+      const idxSrc = idx ? await invoke<string>('open_file', { path: `${ldir}/${idx.name}` }) : ''
+      const m = parseMessages(idxSrc)
+      for (const f of inner.filter(e => e !== idx)) {
+        const stem = f.name.replace(/\.\w+$/, '')
+        if (idx && !new RegExp(`\\b${stem}\\b`).test(idxSrc)) continue
+        for (const [k, v] of parseMessages(await invoke<string>('open_file', { path: `${ldir}/${f.name}` }))) if (!m.has(`${stem}.${k}`)) m.set(`${stem}.${k}`, v)
+      }
+      if (m.size) { i18nMsgs.value = m; i18nFile.value = idx ? `${ldir}/${idx.name}` : ldir; break }
+    } catch { /* next candidate */ }
+  }
+  applyCanvasView()
+}
+
+// ── Code panel: the file as it will be saved, two-way with the canvas ─────
+const codeOpen = ref(false)
+const codeText = ref('')
+const codeDirty = ref(false)
+const codeError = ref('')
+const codeW = ref(46)   // % of the width
+// "▶ Vista previa": the real app (dev server) next to the canvas, reloaded when files are saved
+const previewOpen = ref(false)
+const previewW = ref(40)
+function togglePreview() { previewOpen.value = !previewOpen.value; nextTick(() => editor?.refresh()) }
+function dragPreview(e: MouseEvent) {
+  const host = (e.currentTarget as HTMLElement).parentElement!.parentElement!
+  const r = host.getBoundingClientRect()
+  const move = (ev: MouseEvent) => { previewW.value = Math.min(75, Math.max(20, ((r.right - ev.clientX) / r.width) * 100)) }
+  const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); editor?.refresh() }
+  window.addEventListener('mousemove', move)
+  window.addEventListener('mouseup', up)
+}
+const codeWrap = ref(localStorage.getItem('design_code_wrap') !== '0')
+const codeLine = ref(0)       // line of the element selected on the canvas
+function toggleWrap() { codeWrap.value = !codeWrap.value; localStorage.setItem('design_code_wrap', codeWrap.value ? '1' : '0') }
+
+// The first line of a component as it is written in the file (attributes as the converter writes them)
+function firstLineOf(comp: any): string {
+  const html: string = comp?.toHTML?.() ?? ''
+  if (!html) return ''
+  const tpl: string = currentFormat.value === 'vue' ? canvasToTemplate(html, null, null).template : html
+  return tpl.split('\n').map(l => l.trim()).find(Boolean) ?? ''
+}
+/** Line (1-based) of `needle` in `text`, preferring an exact line, then the opening tag with its first attribute. */
+function findLine(text: string, needle: string): number {
+  if (!needle) return 0
+  const lines = text.split('\n').map(l => l.trim())
+  let i = lines.findIndex(l => l === needle)
+  if (i < 0) i = lines.findIndex(l => l.startsWith(needle.slice(0, 70)))
+  if (i < 0) { const head = needle.match(/^<[\w.-]+(?:\s+[^\s>]+)?/)?.[0]; if (head) i = lines.findIndex(l => l.startsWith(head)) }
+  return i + 1
+}
+function locateSelected(comp: any) {
+  if (!codeOpen.value) return
+  const n = findLine(codeText.value, firstLineOf(comp))
+  if (n) codeLine.value = n
+}
+let applying = false
+let syncTimer = 0
+const codeLang = computed(() => currentFormat.value === 'vue' ? 'vue' : 'html')
+
+function cleanCss(css: string) {
+  return css.replace(/\*\s*\{\s*box-sizing:\s*border-box;\s*\}\s*body\s*\{\s*margin:\s*0;\s*\}/g, '').trim()
+}
+/** What "Save" would write right now. */
+function sourceNow(): string {
+  if (!editor) return ''
+  const html = editor.getHtml(), css = cleanCss(editor.getCss() ?? '')
+  const sess = fileSession.value
+  if (sess) {
+    if (sess.kind === 'vue') return joinVueSfc(sess.parts!, canvasToTemplate(html, sess.wrapperOpen, sess.wrapperTag).template)
+    return joinHtml(sess.original, html, css)
+  }
+  const page = manifest.value?.pages.find(p => p.id === currentPageId.value)
+  return manifest.value?.format === 'vue' ? wrapVueSfc(html, css) : wrapHtmlDocument(page?.title ?? 'diseno', html, css, true)
+}
+function syncCode() {
+  if (!codeOpen.value || codeDirty.value || applying) return
+  codeText.value = sourceNow()
+}
+function scheduleCodeSync() {
+  if (!codeOpen.value || applying) return
+  clearTimeout(syncTimer)
+  syncTimer = window.setTimeout(syncCode, 350)
+}
+function onCodeEdit(v: string) {
+  if (v === codeText.value) return
+  codeText.value = v
+  codeDirty.value = true
+  codeError.value = ''
+}
+function toggleCode() {
+  codeOpen.value = !codeOpen.value
+  codeDirty.value = false
+  codeError.value = ''
+  if (codeOpen.value) codeText.value = sourceNow()
+  nextTick(() => editor?.refresh())
+}
+/** Code -> canvas. */
+function applyCode() {
+  if (!editor) return
+  const code = codeText.value
+  applying = true
+  try {
+    const sess = fileSession.value
+    if (sess?.kind === 'vue' || (!sess && manifest.value?.format === 'vue')) {
+      if (sess) {
+        const parts = splitVueSfc(code)
+        if (!parts) throw new Error(t('gNoTemplate'))
+        const c = templateToCanvas(parts.inner)
+        sess.parts = parts; sess.wrapperOpen = c.wrapperOpen; sess.wrapperTag = c.wrapperTag
+        editor.setComponents(c.html)
+      } else {
+        const { html, css } = parseVueSfc(code)
+        editor.setComponents(html); editor.setStyle(`${BASE_BLOCK_CSS}\n${css}`)
+      }
+    } else {
+      const { html, css } = sess ? (() => { const h = splitHtml(code); return { html: h.body, css: h.css } })() : parseHtmlDocument(code)
+      editor.setComponents(html); editor.setStyle(`${BASE_BLOCK_CSS}\n${css}`)
+    }
+    codeDirty.value = false
+    codeError.value = ''
+  } catch (e) { codeError.value = t('gCodeErr', { e: e instanceof Error ? e.message : String(e) }) }
+  finally { setTimeout(() => { applying = false; syncCode(); applyCanvasView() }, 400) }
+}
+async function openInCodeEditor() {
+  const sess = fileSession.value
+  const page = manifest.value?.pages.find(p => p.id === currentPageId.value)
+  const path = sess ? sess.path : page && projectDir.value ? `${projectDir.value}/${page.file}` : ''
+  if (!path) return
+  // the line of the selected element in the file on disk (it may differ from the panel until saved)
+  let line = 0
+  const needle = firstLineOf(editor?.getSelected())
+  if (needle) {
+    try { line = findLine(sess ? sess.original : await invoke<string>('open_file', { path }), needle) } catch { /* open at the top */ }
+  }
+  store.openFile(path, line || undefined)
+}
+function dragCode(e: MouseEvent) {
+  const host = (e.currentTarget as HTMLElement).parentElement!.parentElement!
+  const r = host.getBoundingClientRect()
+  const move = (ev: MouseEvent) => { codeW.value = Math.min(75, Math.max(20, ((r.right - ev.clientX) / r.width) * 100)) }
+  const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); editor?.refresh() }
+  window.addEventListener('mousemove', move)
+  window.addEventListener('mouseup', up)
 }
 
 async function openPageEditor(pageId: string) {
@@ -399,8 +713,9 @@ const fileSession = ref<FileSession | null>(null)
 const currentFormat = computed<DesignFormat>(() => fileSession.value ? (fileSession.value.kind === 'vue' ? 'vue' : 'html') : (manifest.value?.format ?? 'html'))
 const fileBase = (p: string) => p.split('/').pop() ?? p
 
-async function openFileInDesigner(path: string) {
+async function openFileInDesigner(path: string, reload = false) {
   openingError.value = ''
+  const wasReadOnly = reload && fileSession.value?.path === path ? fileSession.value.readOnly : null
   try {
     const original = await invoke<string>('open_file', { path })
     const kind: 'vue' | 'html' = path.toLowerCase().endsWith('.vue') ? 'vue' : 'html'
@@ -420,13 +735,17 @@ async function openFileInDesigner(path: string) {
       html = h.body; css = h.css
       sess = { path, kind, original, wrapperOpen: null, wrapperTag: null, readOnly: false }
     }
-    if (kind === 'html' && reasons.length) {
+    if (wasReadOnly !== null) sess.readOnly = wasReadOnly   // a reload keeps the answer given when it was opened
+    else if (kind === 'html' && reasons.length) {
       // scripts inside <body> would be dropped by the canvas: only let the user look, or save a copy
       const edit = await ask(t('gAskEdit', { file: fileBase(path), reasons: reasons.join('\n• ') }),
         { title: t('gAskTitle'), kind: 'warning', okLabel: t('gEditBackup'), cancelLabel: t('gViewOnly') })
       sess.readOnly = !edit
     } else if (reasons.length) { statusMsg.value = reasons[0]; setTimeout(() => { statusMsg.value = '' }, 9000) }
     fileSession.value = sess
+    nameTab(path)
+    if (kind === 'vue') loadI18n(path)
+    else { i18nMsgs.value = null; i18nFile.value = '' }
     mode.value = 'editor'
     await mountEditor(html, css, kind === 'vue' ? 'vue' : 'html')
   } catch (e) { openingError.value = t('uErrOpen', { e: String(e) }) }
@@ -451,6 +770,11 @@ async function saveFileSession() {
     await invoke('save_file', { path: `${sess.path}.owee.bak`, content: sess.original })
     await invoke('save_file', { path: sess.path, content: out })
     sess.original = out
+    resetDirty()
+    // the same file open in a code tab: show the saved version there too (unless it has its own unsaved edits)
+    const codeTab = store.state.tabs.find(x => x.path === sess.path && x.type === 'code')
+    if (codeTab && !codeTab.modified) codeTab.content = out
+    else if (codeTab) note += ' ' + t('gCodeTabModified')
     if (sess.kind === 'vue') sess.parts = splitVueSfc(out) ?? sess.parts
     statusMsg.value = t('gSavedIn', { file: fileBase(sess.path), note })
     setTimeout(() => { statusMsg.value = '' }, 9000)
@@ -475,8 +799,53 @@ function leaveFileSession() {
   mode.value = 'start'
 }
 
+function nameTab(file: string) {
+  const tab = store.state.tabs.find(x => x.path === props.tabPath)
+  if (tab) { tab.name = `🎨 ${fileBase(file)}`; tab.designFile = file }
+}
+
+// ── Sync with the code editor and the disk ─────────────────────────────────
+// Saved in a code tab (or changed on disk while this tab was hidden): reload, or ask when the canvas has changes.
+const externalChange = ref(false)
+const isDirty = () => !!editor && ((editor as any).getDirtyCount?.() ?? 0) > 0
+async function onExternalContent(content: string) {
+  const sess = fileSession.value
+  if (!sess || content === sess.original) return
+  if (isDirty()) { externalChange.value = true; return }
+  await reloadFromDisk()
+}
+async function reloadFromDisk() {
+  const sess = fileSession.value
+  if (!sess) return
+  externalChange.value = false
+  const keepCode = codeOpen.value
+  await openFileInDesigner(sess.path, true)
+  if (keepCode) { codeDirty.value = false; codeText.value = sourceNow() }
+  statusMsg.value = t('gReloaded', { file: fileBase(sess.path) })
+  setTimeout(() => { statusMsg.value = '' }, 5000)
+}
+function onFileSaved(e: Event) {
+  const d = (e as CustomEvent).detail as { path?: string; content?: string } | undefined
+  if (d?.path && d.path === fileSession.value?.path && typeof d.content === 'string') onExternalContent(d.content)
+}
+watch(() => props.active, async (on) => {
+  if (!on) return
+  await nextTick()
+  editor?.refresh()
+  applyCanvasView()
+  const sess = fileSession.value
+  if (sess) { try { onExternalContent(await invoke<string>('open_file', { path: sess.path })) } catch { /* file gone */ } }
+})
+
 onMounted(async () => {
-  // "Abrir en Diseño" from the project map
+  window.addEventListener('file-saved', onFileSaved)
+  // the file this tab was opened for (Flows "Abrir en Diseño", "Abrir componente")
+  if (props.initialFile) {
+    if (/\.(ui|qml)$/i.test(props.initialFile)) { nativeUi.pendingImport = props.initialFile; nativeUi.active = true; mode.value = 'native' }
+    else await openFileInDesigner(props.initialFile)
+    return
+  }
+  // older hand-off (another view asked for a file before opening a blank design tab)
   const req = designRequest.path
   if (req) {
     designRequest.path = null
@@ -568,6 +937,7 @@ async function generateWithAi() {
 }
 
 onBeforeUnmount(() => {
+  window.removeEventListener('file-saved', onFileSaved)
   editor?.destroy()
   editor = null
 })
@@ -649,10 +1019,18 @@ onBeforeUnmount(() => {
       <div class="design-toolbar">
         <button class="design-btn" @click="fileSession ? leaveFileSession() : backToMap()">{{ fileSession ? t('gClose') : t('designBackToMap') }}</button>
         <span v-if="fileSession" class="design-file-name" :title="fileSession.path">📄 {{ fileBase(fileSession.path) }}<em v-if="fileSession.readOnly">{{ t('gReadOnly') }}</em></span>
+        <template v-if="currentFormat === 'vue'">
+          <button class="design-btn" :class="{ 'design-btn--on': branchAll }" :title="t('gBranchesTip')" @click="toggleBranchAll">{{ branchAll ? t('gBranchesAll') : t('gBranchesOne') }}</button>
+          <button v-for="h in selHandlers" :key="h.fn" class="design-btn design-btn--flow" :title="t('gToFlows', { fn: h.fn })" @click="showInFlows(h.fn)">ƒ {{ h.fn }} ↗</button>
+          <button v-if="compOpen" class="design-btn design-btn--open" :title="compOpen.path" @click="openComponent">↪ {{ fileBase(compOpen.path) }}</button>
+          <button v-if="i18nMsgs" class="design-btn" :class="{ 'design-btn--on': showTexts }" :title="t('gTextsTip', { file: i18nFile })" @click="toggleTexts">🌐 {{ showTexts ? t('gTextsOn') : t('gTextsOff') }}</button>
+        </template>
         <div class="design-spacer" />
         <span v-if="statusMsg" class="design-status">{{ statusMsg }}</span>
         <button v-if="fileSession" class="design-btn" @click="saveFileCopy">{{ t('gSaveCopy') }}</button>
         <button class="design-btn design-btn--accent" :disabled="!!fileSession?.readOnly" @click="fileSession ? saveFileSession() : savePage()">{{ fileSession ? t('gSaveFile') : t('designSave') }}</button>
+        <button class="design-btn" :class="{ 'design-btn--on': codeOpen }" @click="toggleCode">{{ t('gCodeBtn') }}</button>
+        <button class="design-btn" :class="{ 'design-btn--on': previewOpen }" :title="t('gPreviewTip')" @click="togglePreview">{{ t('gPreviewBtn') }}</button>
         <button class="design-btn" @click="exportCopy('html')">{{ t('designExportHtml') }}</button>
         <button class="design-btn" @click="exportCopy('vue')">{{ t('designExportVue') }}</button>
       </div>
@@ -667,7 +1045,43 @@ onBeforeUnmount(() => {
         </button>
         <span v-if="aiError" class="design-ai-error">{{ aiError }}</span>
       </div>
-      <div ref="canvasEl" class="design-canvas" />
+      <div v-if="externalChange" class="design-chain design-external">
+        <span>{{ t('gExternalChange', { file: fileBase(fileSession?.path ?? '') }) }}</span>
+        <button class="design-btn design-btn--accent" @click="reloadFromDisk">{{ t('gReload') }}</button>
+        <button class="design-btn" @click="externalChange = false">{{ t('gIgnore') }}</button>
+      </div>
+      <div v-if="chainBar && !branchAll" class="design-chain">
+        <span>{{ t('gBranchShow') }}</span>
+        <button v-for="(l, i) in chainBar.labels" :key="i" class="design-btn" :class="{ 'design-btn--on': i === chainBar.active }" @click="showBranch(i)"><code>{{ l }}</code></button>
+      </div>
+      <div class="design-work">
+        <div ref="canvasEl" class="design-canvas" />
+        <div v-if="codeOpen" class="design-code" :style="{ width: codeW + '%' }" @keydown.ctrl.enter.prevent="applyCode">
+          <div class="design-code-drag" @mousedown.prevent="dragCode" />
+          <div class="design-code-head">
+            <b>{{ t('gCodeTitle') }}</b>
+            <span v-if="codeDirty" class="design-code-dirty">{{ t('gCodeDirty') }}</span>
+            <div class="design-spacer" />
+            <button class="design-btn design-btn--accent" :disabled="!codeDirty || !!fileSession?.readOnly" @click="applyCode">{{ t('gApplyCode') }}</button>
+            <button class="design-btn" :class="{ 'design-btn--on': codeWrap }" :title="t('gWrapTip')" @click="toggleWrap">⏎</button>
+            <button class="design-btn design-btn--open" :title="t('gOpenInEditorTip')" @click="openInCodeEditor">{{ t('gOpenInEditor') }}</button>
+            <button class="design-btn" @click="toggleCode">✕</button>
+          </div>
+          <div v-if="codeError" class="design-code-err">{{ codeError }}</div>
+          <div class="design-code-hint">{{ t('gCodeHint') }}</div>
+          <CodeViewer class="design-code-editor" :model-value="codeText" :lang="codeLang" :readonly="false" :wrap="codeWrap" :highlight-line="codeLine" @update:model-value="onCodeEdit" />
+        </div>
+        <div v-if="previewOpen" class="design-code design-preview" :style="{ width: previewW + '%' }">
+          <div class="design-code-drag" @mousedown.prevent="dragPreview" />
+          <div class="design-code-head">
+            <b>{{ t('gPreviewTitle') }}</b>
+            <span class="design-code-hint-inline">{{ t('gPreviewHint') }}</span>
+            <div class="design-spacer" />
+            <button class="design-btn" @click="togglePreview">✕</button>
+          </div>
+          <div class="design-preview-body"><BrowserView initial-url="" :path="`${tabPath}#preview`" /></div>
+        </div>
+      </div>
     </template>
   </div>
 </template>
@@ -720,7 +1134,26 @@ onBeforeUnmount(() => {
 .design-btn--accent { border-color:var(--accent); color:var(--accent); }
 .design-btn--accent:hover { background:var(--accent); color:#fff; }
 
-.design-canvas { flex:1; min-height:0; }
+.design-work { flex:1; min-height:0; display:flex; }
+.design-canvas { flex:1; min-height:0; min-width:0; position:relative; overflow:hidden; }   /* GrapesJS panels must not spill over the code panel */
+.design-code { position:relative; display:flex; flex-direction:column; min-width:280px; border-left:1px solid var(--border); background:var(--bg-dark); }
+.design-code-drag { position:absolute; left:-3px; top:0; bottom:0; width:6px; cursor:col-resize; z-index:3; }
+.design-code-drag:hover { background:var(--accent); opacity:.5; }
+.design-code-head { display:flex; align-items:center; gap:6px; padding:6px 8px; border-bottom:1px solid var(--border); font-size:12px; color:var(--fg); }
+.design-code-dirty { font-size:11px; color:#f0883e; }
+.design-code-err { font-size:11px; color:#f85149; padding:4px 8px; }
+.design-code-hint { font-size:10.5px; color:var(--fg-muted); padding:4px 8px; line-height:1.4; }
+.design-code-editor { flex:1; min-height:0; border-radius:0; border-left:none; border-right:none; border-bottom:none; }
+.design-btn--on { border-color:var(--accent) !important; color:var(--accent) !important; }
+.design-chain { display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:4px 10px; font-size:11px; color:var(--fg-muted); background:var(--bg-dark); border-bottom:1px solid var(--border); }
+.design-chain code { font-size:11px; }
+.design-external { color:#f0883e; }
+.design-preview-body { flex:1; min-height:0; position:relative; display:flex; flex-direction:column; }
+.design-preview-body > * { flex:1; min-height:0; }
+.design-code-hint-inline { font-size:10.5px; color:var(--fg-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.design-btn--flow { color:#3b82f6 !important; border-color:#3b82f6 !important; }
+.design-btn--open { color:var(--fg) !important; border-color:var(--fg-muted) !important; }
+.design-code-head b { white-space:nowrap; }
 .design-canvas :deep(.gjs-editor) {
   height:100%;
   /* GrapesJS's skin variables — kept as a first layer, but the concrete

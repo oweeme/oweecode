@@ -1,5 +1,34 @@
 # Changelog
 
+## Sin publicar
+
+### Novedades
+- **Flujos → Funciones y llamadas:** qué función llama a cuál en todo el proyecto (PHP, JavaScript/TypeScript, Vue, React, Svelte, HTML, Go, Python y Rust, leídos con tree-sitter), con el puente del frontend al backend: `fetch`/`axios`/`http.post`/`$.ajax`/`<form action>`/wrappers propios → ruta (`Router::post`, Laravel, Express, gin/chi/echo/net-http, Flask, FastAPI, Django, axum, actix, Next.js) → controlador, e `invoke('cmd')` → `#[tauri::command]`. Buscador de funciones, rutas y archivos; cadena de llamadas de 1 a 4 niveles; panel con el código y sus llamadas; **✨ Explicar cómo funciona** con la IA configurada. Un proyecto de 2600 archivos se analiza en unos 4 segundos.
+- **Diseño:**
+  - una pestaña por archivo que conserva su estado al cambiar de pestaña;
+  - panel **</> Código** con el editor de OweeCode y sincronización en los dos sentidos (sustituye al editor de código de GrapesJS);
+  - **ramas `v-if`** (se ve una por bloque y se elige cuál);
+  - **textos reales** de vue-i18n en el lienzo;
+  - **componentes propios** como cajas con su nombre, que se abren con **↪**;
+  - **▶ Vista previa real** con tu servidor de desarrollo;
+  - **ƒ → Flujos** desde los `@click`;
+  - recarga cuando el archivo cambia en el editor o en el disco.
+- Abrir un resultado del buscador global o «Abrir en la línea» lleva el cursor a esa línea (antes abría el archivo arriba).
+- El mapa del proyecto incluye ahora la carpeta `src-tauri` (el backend Rust de los proyectos Tauri).
+- Las pantallas nuevas están traducidas a los 8 idiomas.
+
+### Correcciones
+- **Diseño estropeaba algunos `.vue` al guardar.** Desde ahora, al guardar:
+  - se conserva el contenido de `<template v-if>` / `v-else-if` y de los slots (antes desaparecía);
+  - los `<button>` nativos conservan su contenido (antes quedaba «Send»);
+  - los `q-btn` con `:label` ya no reciben un `label="Send"` falso;
+  - `{{ a > b }}` ya no se guarda como `&gt;`;
+  - el template ya no se aplana en una sola línea;
+  - los componentes vacíos vuelven a escribirse como `<Componente />`.
+
+  Si guardaste un archivo desde Diseño con una versión anterior, revisa su copia `.owee.bak`.
+- En Diseño, los atajos (Supr, Ctrl+Z) solo actúan sobre la pestaña de Diseño visible y nunca mientras escribes en otro campo.
+
 ## 1.6.0 — 2026-11-08
 
 ### Novedades

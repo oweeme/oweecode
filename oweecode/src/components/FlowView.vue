@@ -6,6 +6,9 @@
 //  - Also: SQL schema + sample data, code skeleton per language, AI-built flows.
 //  - "Mapa del proyecto": reads imports of an existing project (JS/TS/Vue, Python,
 //    PHP, Go, Rust, HTML/CSS) and draws which file depends on which.
+//  - "Funciones y llamadas": which function calls which, across files and from the
+//    front to the back (fetch/axios -> route -> controller, invoke -> Rust command);
+//    search any function or route and see its chain, its code, and an AI explanation.
 import { ref, computed, onMounted, toRefs, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { ask, open as openDialog } from '@tauri-apps/plugin-dialog'
@@ -20,7 +23,6 @@ import '@vue-flow/minimap/dist/style.css'
 import { loadProviderKey, type Provider } from '../composables/aiProviders'
 import { useEditorStore } from '../composables/useEditorStore'
 import { flowState } from '../composables/useFlowState'
-import { designRequest } from '../composables/designRequest'
 import { buildSql, type Dialect } from '../composables/flowSeed'
 import { buildCode, CODE_LANGS, type CodeLang } from '../composables/flowCodegen'
 import { evalCondition, fill, fillSql, isReadQuery, mergeOutput, RUN_LANGS, type Ctx } from '../composables/flowRunner'
@@ -28,11 +30,15 @@ import { useDatabaseStore, type DbConnection } from '../composables/useDatabaseS
 import { useI18n, type ExtraKey } from '../composables/useI18n'
 import { extraEn } from '../composables/i18nExtra'
 import { FLOW_KINDS, MAP_KINDS, kindInfo, type BlockKind } from '../composables/flowKinds'
+import CodeViewer from './CodeViewer.vue'
+import { flowRequest } from '../composables/flowRequest'
+import { detectLanguage } from '../composables/useEditorStore'
+import { scanCode, searchCode, codeEntry, codeAround, layoutAround, readRange, clearCodeCache, explainPrompt, explainSystem, symLabel, symWhere, nodeId, symId, type CodeHit, type CodeLink } from '../composables/codeGraph'
 
 const store = useEditorStore()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const { connections: dbConns } = useDatabaseStore()
-const { addEdges, fitView, setCenter, getViewport, setViewport } = useVueFlow()
+const { addEdges, fitView, setCenter, getViewport, setViewport, onNodesInitialized } = useVueFlow()
 const { nodeResults, resultTab, mode, nodes, edges, flowName, selectedId, framework, mapNotice, showAi, aiText, dialect, seedRows, codeLang, runInput, runLog, nodeStatus, running, showLog } = toRefs(flowState)
 
 // block names end up as table / function names in the generated SQL and code: they stay English ASCII in every language
@@ -441,7 +447,7 @@ async function generateWithAi() {
 
 
 // ── Camera: remember zoom/position per mode ─────────────────────────────────
-const viewKey = () => (mode.value === 'map' ? (flowState.isolated ? 'iso' : 'map') : 'flow')
+const viewKey = () => (mode.value === 'code' ? 'code' : mode.value === 'map' ? (flowState.isolated ? 'iso' : 'map') : 'flow')
 function saveViewport() { flowState.viewports[viewKey()] = { ...getViewport() } }
 function restoreViewport(fallbackFit = true, delay = 60) {
   setTimeout(() => {
@@ -460,6 +466,7 @@ const pool = computed<PoolItem[]>(() => {
   return (nodes.value as any[]).map(n => ({ id: n.id, name: String(n.data.label), sub: String(n.data.desc ?? '') }))
 })
 const searchResults = computed(() => {
+  if (mode.value === 'code') return codeResults.value.map(h => ({ id: String(h.id), name: `${kindInfo(h.kind).icon} ${symLabel(h)}`, sub: [kl(kindInfo(h.kind)), h.file ? `${h.file}:${h.line}` : ''].filter(Boolean).join(' · ') }))
   const q = search.value.trim().toLowerCase()
   if (!q) return []
   return pool.value.filter(i => i.name.toLowerCase().includes(q) || i.sub.toLowerCase().includes(q)).slice(0, 14)
@@ -467,6 +474,7 @@ const searchResults = computed(() => {
 
 function focusNode(id: string) {
   searchOpen.value = false
+  if (mode.value === 'code') { centerOn(Number(id)); return }
   const g = flowState.graph as ProjectGraph | null
   if (mode.value === 'map' && g) {
     const kind = g.nodes.find(n => n.id === id)?.kind
@@ -490,6 +498,7 @@ const relations = computed(() => {
 
 // Dim everything that is not directly related to the selected file
 function applyHighlight() {
+  if (mode.value === 'code') return   // the call chain keeps its own edge styles
   const id = selectedId.value
   const rel = relations.value
   const keep = new Set<string>(id ? [id, ...rel.imports, ...rel.usedBy] : [])
@@ -584,15 +593,207 @@ function toggleKind(k: string) {
   renderMap(false)
 }
 
-function setMode(m: 'flow' | 'map') {
+function setMode(m: 'flow' | 'map' | 'code') {
   if (m === mode.value) return
   saveViewport()
   if (mode.value === 'flow') flowState.flowBackup = { nodes: nodes.value, edges: edges.value }
   mode.value = m
   selectedId.value = null
+  search.value = ''
   if (m === 'flow') { nodes.value = flowState.flowBackup.nodes; edges.value = flowState.flowBackup.edges; restoreViewport(true, 60) }
+  else if (m === 'code') { nodes.value = []; edges.value = []; if (flowState.codeRoot === root.value && flowState.codeAround) { renderCode(false); restoreViewport(true, 80) } else loadCode() }
   else if (flowState.graph) { nodes.value = []; edges.value = []; renderMap(true) }   // reuse the last analysis: no re-scan, same camera
   else { nodes.value = []; edges.value = []; loadMap() }
+}
+
+
+// ── Functions & calls ───────────────────────────────────────────────────────
+const codeBusy = ref(false)
+const codeResults = ref<CodeHit[]>([])
+const codeFilter = ref('')
+const explaining = ref(false)
+interface CodeSel { hit: CodeHit; callers: CodeLink[]; callees: CodeLink[]; names: Map<number, CodeHit> }
+const codeSel = ref<CodeSel | null>(null)
+const codeSnippet = ref<{ text: string; from: number; lang: string } | null>(null)
+const codeErr = ref('')
+
+async function loadCode(force = false) {
+  if (!root.value) { say(t('wOpenFirst')); return }
+  if (!force && flowState.codeSummary && flowState.codeRoot === root.value) return
+  codeBusy.value = true
+  status.value = t('wCodeAnalyzing')
+  try {
+    const s = await scanCode(root.value)
+    flowState.codeSummary = s
+    flowState.codeRoot = root.value
+    flowState.codeEntry = await codeEntry(root.value)
+    clearCodeCache()
+    framework.value = s.framework
+    const prev = flowState.codeCenter
+    flowState.codeCenter = null; flowState.codeAround = null; flowState.codeExplain = ''
+    nodes.value = []; edges.value = []; selectedId.value = null
+    say(codeStats.value)
+    // after a rescan the ids change: look the old center up again by name
+    if (force && prev !== null && codeSel.value) {
+      const h = codeSel.value.hit
+      const again = (await searchCode(root.value, h.name, 80)).find(x => x.file === h.file && x.kind === h.kind)
+      if (again) centerOn(again.id)
+    }
+  } catch (e) { say(`Error: ${e}`) }
+  finally { codeBusy.value = false }
+}
+
+const codeStats = computed(() => {
+  const s = flowState.codeSummary
+  return s ? t('wCodeStats', { files: s.files, fns: s.symbols, routes: s.routes, calls: s.calls, s: (s.ms / 1000).toFixed(1) }) : ''
+})
+
+let searchTimer = 0
+watch(search, q => {
+  if (mode.value !== 'code') return
+  clearTimeout(searchTimer)
+  searchTimer = window.setTimeout(async () => {
+    if (!q.trim() || flowState.codeRoot !== root.value) { codeResults.value = []; return }
+    try { codeResults.value = await searchCode(root.value, q) } catch { codeResults.value = [] }
+  }, 140)
+})
+
+async function centerOn(id: number) {
+  searchOpen.value = false
+  flowState.codeCenter = id
+  flowState.codeExplain = ''
+  await refreshAround(true)
+}
+
+async function refreshAround(fit = true) {
+  const id = flowState.codeCenter
+  if (id === null || !root.value) return
+  try {
+    flowState.codeAround = await codeAround(root.value, id, flowState.codeDepthIn, flowState.codeDepthOut, flowState.codeOnlySure)
+    renderCode(fit)
+    selectedId.value = nodeId(id)
+    loadSel()
+  } catch (e) { say(`Error: ${e}`) }
+}
+
+function renderCode(fit = true) {
+  const a = flowState.codeAround, id = flowState.codeCenter
+  if (!a || id === null) { nodes.value = []; edges.value = []; return }
+  const l = layoutAround(a, id)
+  pendingFit = fit
+  nodes.value = l.nodes
+  edges.value = l.edges
+  // fit once VueFlow has measured the new boxes (a fixed delay fitted unmeasured nodes)
+  if (fit) setTimeout(fitCode, 600)
+}
+let pendingFit = false
+function fitCode() {
+  if (!pendingFit || mode.value !== 'code') return
+  pendingFit = false
+  fitView({ padding: 0.2, maxZoom: 1.2 })
+}
+onNodesInitialized(() => { if (mode.value === 'code') fitCode() })
+
+// the code panel can be widened by dragging its left edge
+function dragSide(e: MouseEvent) {
+  const x0 = e.clientX, w0 = flowState.codeSideW
+  const move = (ev: MouseEvent) => { flowState.codeSideW = Math.min(Math.max(300, w0 + x0 - ev.clientX), Math.round(window.innerWidth * 0.7)) }
+  const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up) }
+  window.addEventListener('mousemove', move)
+  window.addEventListener('mouseup', up)
+}
+
+function backToEntry() {
+  flowState.codeCenter = null; flowState.codeAround = null; flowState.codeExplain = ''
+  nodes.value = []; edges.value = []; selectedId.value = null
+}
+
+// side panel of the selected symbol: its code, who calls it and what it calls
+let selToken = 0
+async function loadSel() {
+  const sid = selectedId.value
+  if (mode.value !== 'code' || !sid?.startsWith('c')) { codeSel.value = null; return }
+  const id = symId(sid)
+  const my = ++selToken
+  try {
+    const info = await codeAround(root.value, id, 1, 1, false, 600)
+    if (my !== selToken) return
+    const hit = info.nodes.find(n => n.id === id)
+    if (!hit) return
+    codeSel.value = { hit, callers: info.callers, callees: info.callees, names: new Map(info.nodes.map(n => [n.id, n])) }
+    codeSnippet.value = null
+    codeErr.value = ''
+    if (hit.file && hit.kind !== 'endpoint') {
+      try {
+        const c = await readRange(root.value, hit, 400, 25)
+        if (my === selToken) codeSnippet.value = { ...c, lang: detectLanguage(hit.file.split('/').pop() ?? '') }
+      } catch { if (my === selToken) codeErr.value = t('wNoCode') }
+    }
+  } catch { if (my === selToken) codeSel.value = null }
+}
+watch(selectedId, () => { if (mode.value === 'code') loadSel() })
+
+const nameOf = (id: number) => { const h = codeSel.value?.names.get(id); return h ? `${kindInfo(h.kind).icon} ${symLabel(h)}` : `#${id}` }
+const whereOf = (id: number) => { const h = codeSel.value?.names.get(id); return h ? symWhere(h) : '' }
+
+function openSym(h: CodeHit, line?: number) {
+  if (h.file) store.openFile(`${root.value}/${h.file}`, line ?? h.line)
+}
+// the call line lives in the caller's file
+function openCall(callerId: number, line: number) {
+  const h = codeSel.value?.names.get(callerId)
+  if (h) openSym(h, line)
+}
+
+const entryList = (list: CodeHit[] | undefined, n = 200) => {
+  const q = codeFilter.value.trim().toLowerCase()
+  return (list ?? []).filter(h => !q || h.name.toLowerCase().includes(q) || h.file.toLowerCase().includes(q)).slice(0, n)
+}
+const entryRoutes = computed(() => entryList(flowState.codeEntry?.routes))
+const entryHubs = computed(() => entryList(flowState.codeEntry?.hubs, 30))
+const entryEndpoints = computed(() => entryList(flowState.codeEntry?.endpoints, 100))
+
+async function explainCode() {
+  const a = flowState.codeAround, id = flowState.codeCenter
+  if (!a || id === null || explaining.value) return
+  const provider = localStorage.getItem('ai_provider') || 'claude'
+  const apiKey = provider === 'ollama' ? 'ollama' : loadProviderKey(provider as Provider)
+  if (!apiKey) { say(t('wNeedKey')); return }
+  const model = localStorage.getItem('ai_model') ?? 'claude-sonnet-4-6'
+  explaining.value = true
+  flowState.codeExplain = ''
+  try {
+    const content = await explainPrompt(root.value, a, id)
+    flowState.codeExplain = await invoke<string>('call_ai', { provider, apiKey, model, system: explainSystem(locale.value), messages: [{ role: 'user', content }] })
+  } catch (e) { flowState.codeExplain = `Error: ${e}` }
+  finally { explaining.value = false }
+}
+
+// From Design ("ƒ guardar → Flujos"): center the chain on that function of that file
+async function takeFlowRequest() {
+  const req = flowRequest.symbol
+  if (!req) return
+  flowRequest.symbol = null
+  if (!root.value || !req.file.startsWith(root.value)) { say(t('wOpenFirst')); return }
+  setMode('code')
+  await loadCode()
+  const rel = req.file.slice(root.value.length + 1)
+  try {
+    const hits = await searchCode(root.value, req.name, 80)
+    const callable = (h: CodeHit) => h.kind === 'function' || h.kind === 'method'
+    const hit = hits.find(h => h.name === req.name && h.file === rel && callable(h)) ?? hits.find(h => h.name === req.name && callable(h))
+    if (hit) centerOn(hit.id)
+    else { search.value = req.name; searchOpen.value = true; say(t('wFnNotFound', { fn: req.name })) }
+  } catch (e) { say(`Error: ${e}`) }
+}
+watch(() => flowRequest.symbol, v => { if (v) takeFlowRequest() })
+
+// from the file map: the functions of that file
+async function showFileFunctions(file: string) {
+  setMode('code')
+  await loadCode()
+  search.value = file
+  searchOpen.value = true
 }
 
 // Files the visual designers can open: Quasar/Vue pages and HTML, and Qt/GTK .ui files
@@ -600,8 +801,7 @@ const designable = computed(() => /\.(vue|html?|ui|qml)$/i.test(String(selected.
 function openInDesign() {
   const f = selected.value?.data.file
   if (!f) return
-  designRequest.path = `${root.value}/${f}`
-  store.openDesignTab()
+  store.openDesignTab(`${root.value}/${f}`)
 }
 
 function openSelectedFile() {
@@ -610,7 +810,13 @@ function openSelectedFile() {
 }
 
 // Coming back to this tab: the state is still there, just re-fit the view.
-onMounted(() => { refreshSaved(); if (nodes.value.length) restoreViewport(true, 150) })
+onMounted(() => {
+  refreshSaved()
+  if (mode.value === 'code' && !nodes.value.length && flowState.codeAround) renderCode(false)
+  if (nodes.value.length) restoreViewport(true, 150)
+  if (mode.value === 'code') loadSel()
+  takeFlowRequest()
+})
 </script>
 
 <template>
@@ -619,10 +825,11 @@ onMounted(() => { refreshSaved(); if (nodes.value.length) restoreViewport(true, 
       <div class="flow-seg">
         <button :class="{ on: mode === 'flow' }" @click="setMode('flow')">{{ t('wFlowTab') }}</button>
         <button :class="{ on: mode === 'map' }" @click="setMode('map')">{{ t('wMapTab') }}</button>
+        <button :class="{ on: mode === 'code' }" @click="setMode('code')">{{ t('wCodeTab') }}</button>
       </div>
 
       <div class="flow-search">
-        <input v-model="search" class="flow-input" :placeholder="mode === 'map' ? t('wSearchFile') : t('wSearchBlock')" @focus="searchOpen = true" @input="searchOpen = true" @keydown.enter="searchResults[0] && focusNode(searchResults[0].id)" @keydown.esc="searchOpen = false" />
+        <input v-model="search" class="flow-input" :placeholder="mode === 'code' ? t('wSearchCode') : mode === 'map' ? t('wSearchFile') : t('wSearchBlock')" @focus="searchOpen = true" @input="searchOpen = true" @keydown.enter="searchResults[0] && focusNode(searchResults[0].id)" @keydown.esc="searchOpen = false" />
         <div v-if="searchOpen && searchResults.length" class="flow-search-pop">
           <button v-for="r in searchResults" :key="r.id" @mousedown.prevent="focusNode(r.id)">
             <b>{{ r.name }}</b><small>{{ r.sub }}</small>
@@ -645,6 +852,22 @@ onMounted(() => { refreshSaved(); if (nodes.value.length) restoreViewport(true, 
         <button class="flow-btn" @click="newFlow">{{ t('wNew') }}</button>
         <button class="flow-btn" @click="copyMermaid">Mermaid</button>
         <button class="flow-btn accent" @click="showAi = !showAi">✨ IA</button>
+      </template>
+      <template v-else-if="mode === 'code'">
+        <span class="flow-fw" v-if="framework">{{ framework }}</span>
+        <label class="flow-lbl">{{ t('wDepthIn') }}
+          <select v-model.number="flowState.codeDepthIn" class="flow-input" @change="refreshAround(false)"><option :value="0">{{ t('wLevel0') }}</option><option :value="1">{{ t('wLevel1') }}</option><option :value="2">{{ t('wLevel2') }}</option><option :value="3">{{ t('wLevel3') }}</option></select>
+        </label>
+        <label class="flow-lbl">{{ t('wDepthOut') }}
+          <select v-model.number="flowState.codeDepthOut" class="flow-input" @change="refreshAround(false)"><option :value="1">{{ t('wLevel1') }}</option><option :value="2">{{ t('wLevel2') }}</option><option :value="3">{{ t('wLevel3') }}</option><option :value="4">{{ t('wLevel4') }}</option></select>
+        </label>
+        <label class="flow-lbl" :title="t('wOnlySureTip')"><input v-model="flowState.codeOnlySure" type="checkbox" @change="refreshAround(false)" /> {{ t('wOnlySure') }}</label>
+        <div class="flow-spacer" />
+        <template v-if="flowState.codeCenter !== null">
+          <button class="flow-btn" @click="backToEntry">{{ t('wEntryPoints') }}</button>
+          <button class="flow-btn accent" :disabled="explaining" @click="explainCode">{{ explaining ? t('wExplaining') : t('wExplain') }}</button>
+        </template>
+        <button class="flow-btn" :disabled="codeBusy" @click="loadCode(true)">{{ t('wRescan') }}</button>
       </template>
       <template v-else>
         <span class="flow-fw" v-if="framework">{{ framework }}</span>
@@ -682,9 +905,15 @@ onMounted(() => { refreshSaved(); if (nodes.value.length) restoreViewport(true, 
       <span class="flow-gen-hint">{{ root ? t('wProject', { root }) : t('wNoProject') }}</span>
     </div>
     <div v-if="mapNotice && mode === 'map'" class="flow-notice">{{ mapNotice }}</div>
+    <div v-if="mode === 'code' && flowState.codeSummary" class="flow-gen">
+      <span>{{ codeStats }}</span>
+      <span v-if="flowState.codeSummary.truncated" class="flow-notice-inline">{{ t('wBigProject') }}</span>
+      <span v-if="flowState.codeAround?.cut" class="flow-notice-inline">{{ t('wCutNote') }}</span>
+      <span class="flow-gen-hint">{{ t('wCodeLegend') }}</span>
+    </div>
 
     <div class="flow-body">
-      <VueFlow v-model:nodes="nodes" v-model:edges="edges" :delete-key-code="['Delete', 'Backspace']" :min-zoom="0.05" @move-end="saveViewport" @connect="onConnect" @node-click="(e: any) => selectedId = e.node.id" @pane-click="selectedId = null">
+      <VueFlow v-model:nodes="nodes" v-model:edges="edges" :delete-key-code="mode === 'flow' ? ['Delete', 'Backspace'] : null" :nodes-connectable="mode === 'flow'" :zoom-on-double-click="mode !== 'code'" @node-double-click="(e: any) => mode === 'code' && centerOn(symId(e.node.id))" :min-zoom="0.05" @move-end="saveViewport" @connect="onConnect" @node-click="(e: any) => selectedId = e.node.id" @pane-click="selectedId = null">
         <Background />
         <Controls />
         <MiniMap pannable zoomable class="flow-minimap" node-color="#64748b" mask-color="rgba(0,0,0,0.55)" />
@@ -709,7 +938,64 @@ onMounted(() => { refreshSaved(); if (nodes.value.length) restoreViewport(true, 
         </template>
       </VueFlow>
 
-      <aside v-if="selected" class="flow-side">
+      <div v-if="mode === 'code' && flowState.codeCenter === null" class="code-entry">
+        <p class="code-hint">{{ codeBusy ? t('wCodeAnalyzing') : t('wCodeHint') }}</p>
+        <template v-if="flowState.codeEntry && !codeBusy">
+          <input v-model="codeFilter" class="flow-input" :placeholder="t('wFilterList')" />
+          <div class="code-cols">
+            <section v-if="flowState.codeEntry.routes.length">
+              <h4>{{ t('wRoutesN', { n: flowState.codeEntry.routes.length }) }}</h4>
+              <button v-for="h in entryRoutes" :key="h.id" @click="centerOn(h.id)"><b>⇢ {{ h.name }}</b><small>{{ h.file }}:{{ h.line }}</small></button>
+            </section>
+            <section v-if="flowState.codeEntry.hubs.length">
+              <h4>{{ t('wHubsN') }}</h4>
+              <button v-for="h in entryHubs" :key="h.id" @click="centerOn(h.id)"><b>{{ kindInfo(h.kind).icon }} {{ symLabel(h) }}</b><small>← {{ h.ins }} · {{ h.file }}:{{ h.line }}</small></button>
+            </section>
+            <section v-if="flowState.codeEntry.endpoints.length">
+              <h4>{{ t('wEndpointsN', { n: flowState.codeEntry.endpoints.length }) }}</h4>
+              <button v-for="h in entryEndpoints" :key="h.id" @click="centerOn(h.id)"><b>🌐 {{ h.name }}</b><small>← {{ h.ins }}</small></button>
+            </section>
+          </div>
+        </template>
+      </div>
+
+      <aside v-if="mode === 'code' && (codeSel || flowState.codeExplain || explaining)" class="flow-side code-side" :style="{ width: flowState.codeSideW + 'px' }">
+        <div class="side-drag" @mousedown.prevent="dragSide" />
+        <div v-if="explaining || flowState.codeExplain" class="code-explain-box">
+          <div class="res-head"><span>{{ t('wExplainTitle') }}</span><button v-if="!explaining" class="flow-btn" @click="flowState.codeExplain = ''">✕</button></div>
+          <div v-if="explaining" class="flow-meta">{{ t('wExplaining') }}</div>
+          <pre v-else class="code-explain">{{ flowState.codeExplain }}</pre>
+        </div>
+        <template v-if="codeSel">
+          <div class="flow-side-title code-title"><span :style="{ color: kindInfo(codeSel.hit.kind).color }">{{ kindInfo(codeSel.hit.kind).icon }}</span> {{ symLabel(codeSel.hit) }}</div>
+          <div class="flow-meta">{{ kl(kindInfo(codeSel.hit.kind)) }}<template v-if="codeSel.hit.lang"> · {{ codeSel.hit.lang }}</template></div>
+          <code v-if="codeSel.hit.file" class="flow-path">{{ codeSel.hit.file }}:{{ codeSel.hit.line }}</code>
+          <div class="flow-row" style="margin-top:8px; flex-wrap:wrap">
+            <button v-if="codeSel.hit.file" class="flow-btn accent" @click="openSym(codeSel.hit)">{{ t('wOpenAtLine', { n: codeSel.hit.line }) }}</button>
+            <button v-if="codeSel.hit.id !== flowState.codeCenter" class="flow-btn" @click="centerOn(codeSel.hit.id)">{{ t('wCenterHere') }}</button>
+          </div>
+          <div v-if="codeSnippet" class="code-snippet"><CodeViewer :model-value="codeSnippet.text" :lang="codeSnippet.lang" :first-line="codeSnippet.from" /></div>
+          <div v-else-if="codeErr" class="flow-meta">{{ codeErr }}</div>
+          <label>{{ t('wCallersN', { n: codeSel.callers.length }) }}</label>
+          <div class="rel-list">
+            <div v-for="l in codeSel.callers" :key="'i' + l.call" class="code-rel">
+              <button :class="{ guess: !l.sure }" :title="l.sure ? '' : t('wGuessed')" @click="centerOn(l.id)">← {{ nameOf(l.id) }}<small>{{ whereOf(l.id) }}<template v-if="l.label"> · {{ l.label }}</template></small></button>
+              <button v-if="l.line" class="code-open" :title="t('wOpenAtLine', { n: l.line })" @click="openCall(l.id, l.line)">↗</button>
+            </div>
+            <span v-if="!codeSel.callers.length" class="rel-none">{{ t('wNobody') }}</span>
+          </div>
+          <label>{{ t('wCalleesN', { n: codeSel.callees.length }) }}</label>
+          <div class="rel-list">
+            <div v-for="l in codeSel.callees" :key="'o' + l.call" class="code-rel">
+              <button :class="{ guess: !l.sure }" :title="l.sure ? '' : t('wGuessed')" @click="centerOn(l.id)">→ {{ nameOf(l.id) }}<small>{{ t('wCallLine', { n: l.line }) }}<template v-if="l.label"> · {{ l.label }}</template> · {{ whereOf(l.id) }}</small></button>
+              <button v-if="l.line && codeSel.hit.file" class="code-open" :title="t('wOpenAtLine', { n: l.line })" @click="openSym(codeSel.hit, l.line)">↗</button>
+            </div>
+            <span v-if="!codeSel.callees.length" class="rel-none">{{ t('wNone') }}</span>
+          </div>
+        </template>
+      </aside>
+
+      <aside v-if="selected && mode !== 'code'" class="flow-side">
         <div class="flow-side-title">{{ t('wBlock') }}</div>
         <label>{{ t('wName') }}</label>
         <input v-model="selected.data.label" class="flow-input wide" :readonly="mode === 'map'" />
@@ -795,6 +1081,7 @@ onMounted(() => { refreshSaved(); if (nodes.value.length) restoreViewport(true, 
             <button class="flow-btn accent" @click="openSelectedFile">{{ t('wOpenFile') }}</button>
             <button v-if="designable" class="flow-btn run" @click="openInDesign" :title="t('wOpenDesignTip')">{{ t('wOpenDesign') }}</button>
             <button v-if="!flowState.isolated" class="flow-btn" @click="isolate(selected.id)">{{ t('wIsolate') }}</button>
+            <button class="flow-btn" @click="showFileFunctions(selected.data.file)">{{ t('wCodeTab') }}</button>
           </div>
           <label>{{ t('wUses', { n: relations.imports.length }) }}</label>
           <div class="rel-list"><button v-for="id in relations.imports" :key="id" @click="focusNode(id)" :title="id">→ {{ id.split('/').pop() }}<small>{{ id }}</small></button><span v-if="!relations.imports.length" class="rel-none">{{ t('wNone') }}</span></div>
@@ -860,7 +1147,7 @@ onMounted(() => { refreshSaved(); if (nodes.value.length) restoreViewport(true, 
 .flow-gen { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 10px; border-bottom: 1px solid var(--border); font-size: 11px; color: var(--fg-muted); }
 .flow-gen-hint { margin-left: auto; font-size: 10px; opacity: 0.8; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .flow-notice { font-size: 11px; color: #f0883e; padding: 4px 12px; }
-.flow-body { flex: 1; display: flex; min-height: 0; }
+.flow-body { flex: 1; display: flex; min-height: 0; position: relative; }
 .flow-body :deep(.vue-flow) { flex: 1; }
 .flow-body :deep(.flow-minimap) { background: var(--bg-dark, #141416); border: 1px solid var(--border); border-radius: 6px; }
 .flow-side { width: 300px; border-left: 1px solid var(--border); background: var(--bg-dark, #141416); padding: 12px; overflow: auto; display: flex; flex-direction: column; }
@@ -871,6 +1158,31 @@ onMounted(() => { refreshSaved(); if (nodes.value.length) restoreViewport(true, 
 .flow-path { display: block; font-size: 11px; word-break: break-all; color: var(--fg); background: var(--bg-darkest); padding: 4px 6px; border-radius: 4px; }
 .flow-meta { font-size: 11px; color: var(--fg-muted); margin: 6px 0 10px; line-height: 1.45; }
 .flow-meta code { background: var(--bg-darkest); padding: 0 3px; border-radius: 3px; }
+.flow-lbl { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--fg-muted); }
+.flow-notice-inline { color: #f0883e; }
+.code-entry { position: absolute; inset: 0; right: auto; width: min(100%, 1100px); overflow: auto; padding: 16px 18px; z-index: 5; background: color-mix(in srgb, var(--bg-darkest, #0f1012) 92%, transparent); }
+.code-hint { font-size: 12px; color: var(--fg-muted); max-width: 720px; line-height: 1.5; margin: 0 0 10px; }
+.code-entry > .flow-input { width: 260px; margin-bottom: 10px; }
+.code-cols { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+.code-cols section { border: 1px solid var(--border); border-radius: 6px; max-height: 60vh; overflow: auto; background: var(--bg-dark, #141416); }
+.code-cols h4 { position: sticky; top: 0; margin: 0; padding: 7px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--fg-muted); background: var(--bg-dark, #141416); border-bottom: 1px solid var(--border); }
+.code-cols button { display: block; width: 100%; text-align: left; background: none; border: none; color: var(--fg); font-size: 12px; padding: 4px 10px; cursor: pointer; }
+.code-cols button:hover { background: var(--bg-hover); }
+.code-cols small { display: block; font-size: 10px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.code-side { width: 420px; min-width: 300px; }
+.code-title { word-break: break-all; }
+.code-snippet { height: 340px; margin: 8px 0 4px; resize: vertical; overflow: hidden; }
+.side-drag { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 3; }
+.side-drag:hover { background: var(--accent, #2e9e87); opacity: .5; }
+.code-side { position: relative; }
+.code-explain-box { margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.code-explain { white-space: pre-wrap; word-break: break-word; font-size: 11.5px; line-height: 1.5; margin: 0; max-height: 45vh; overflow: auto; user-select: text; font-family: inherit; }
+.code-rel { display: flex; align-items: stretch; }
+.code-rel button:first-child { flex: 1; min-width: 0; }
+.code-rel button.guess { opacity: 0.8; font-style: italic; }
+.code-side .rel-list { max-height: 220px; }
+.code-side .rel-list small { color: var(--fg-muted); opacity: .9; }
+.code-open { flex: 0 0 auto; width: auto !important; padding: 3px 8px !important; color: var(--accent) !important; }
 .flow-empty { position: absolute; left: 50%; top: 55%; transform: translate(-50%, 0); font-size: 12px; color: var(--fg-muted); max-width: 380px; text-align: center; pointer-events: none; }
 .flow-log { height: 190px; border-top: 1px solid var(--border); background: var(--bg-dark, #141416); display: flex; flex-direction: column; }
 .flow-log-head { display: flex; align-items: center; gap: 8px; padding: 5px 10px; font-size: 11px; color: var(--fg-muted); border-bottom: 1px solid var(--border); }
