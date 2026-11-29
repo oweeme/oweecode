@@ -18,6 +18,10 @@ import PreferencesModal from './components/PreferencesModal.vue'
 import ShortcutsModal from './components/ShortcutsModal.vue'
 import GlobalContextMenu from './components/GlobalContextMenu.vue'
 import UpdateBanner from './components/UpdateBanner.vue'
+import NewProjectModal from './components/NewProjectModal.vue'
+import { newProject } from './composables/newProject'
+import { runCommandFor, RUNNABLE } from './composables/runFile'
+import { invoke } from '@tauri-apps/api/core'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { getVersion } from '@tauri-apps/api/app'
 import { useEditorStore } from './composables/useEditorStore'
@@ -294,35 +298,32 @@ function onMouseUp() {
   isBottomResizing.value = false
 }
 
-// Run current file via terminal
-const RUN_MAP: Record<string, string> = {
-  python:     'python3 "{file}"',
-  javascript: 'node "{file}"',
-  typescript: 'ts-node "{file}"',
-  go:         'go run "{file}"',
-  php:        'php "{file}"',
-  rust:       'cargo run',
-  cpp:        'g++ "{file}" -o /tmp/_ide_out && /tmp/_ide_out',
-  sql:        'mysql < "{file}"',
-  qml:        'qml6 "{file}"',
-  dart:       'dart run "{file}"',
-  java:       'java "{file}"',
-  groovy:     'groovy "{file}"',
-}
-
+// Run current file via terminal (the command depends on the project: see composables/runFile.ts)
 const activeTab = computed(() => store.activeTab())
 const canRun = computed(() => {
   const tab = activeTab.value
-  return tab?.type === 'code' && tab.language in RUN_MAP
+  return tab?.type === 'code' && RUNNABLE.has(tab.language)
 })
+
+// does a path exist? (lists its folder; cached per run)
+async function pathExists(path: string, cache: Map<string, Set<string>>) {
+  const dir = path.slice(0, path.lastIndexOf('/')) || '/'
+  if (!cache.has(dir)) {
+    try { cache.set(dir, new Set((await invoke<{ name: string }[]>('list_dir', { path: dir, showHidden: true })).map(e => e.name))) }
+    catch { cache.set(dir, new Set()) }
+  }
+  return cache.get(dir)!.has(path.slice(path.lastIndexOf('/') + 1))
+}
 
 async function runFile() {
   const tab = activeTab.value
   if (!tab || !canRun.value) return
   await store.saveActiveFile()
+  const cache = new Map<string, Set<string>>()
+  const cmd = await runCommandFor({ file: tab.path, root: store.state.rootPath, lang: tab.language, content: tab.content, has: p => pathExists(p, cache) })
+  if (!cmd) return
   openPanel()
   await new Promise(r => setTimeout(r, 120))
-  const cmd = RUN_MAP[tab.language].replace('{file}', tab.path)
   activeTermRef()?.runCommand(cmd)
   activeTermRef()?.focus()
 }
@@ -353,6 +354,7 @@ function onDbOpenTable(connId: string, tableName: string, connName: string, driv
 
 <template>
   <GlobalContextMenu />
+  <NewProjectModal v-if="newProject.open" />
   <TitleBar />
   <div
     class="ide-root"

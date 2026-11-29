@@ -91,6 +91,15 @@ pub async fn pty_create(
             if !args.is_empty() {
                 c.args(args);
             }
+            // a Python project with its own .venv: the shell starts inside it (same as `. .venv/bin/activate`
+            // for running python/pip, without typing anything in the terminal)
+            let venv = std::path::Path::new(&cwd).join(".venv");
+            if venv.join("bin/activate").is_file() && std::env::var_os("VIRTUAL_ENV").is_none() {
+                let path = std::env::var("PATH").unwrap_or_default();
+                c.env("VIRTUAL_ENV", venv.to_string_lossy().as_ref());
+                c.env("VIRTUAL_ENV_PROMPT", ".venv");
+                c.env("PATH", format!("{}:{path}", venv.join("bin").to_string_lossy()));
+            }
             c.cwd(&cwd);
             c.env("TERM", "xterm-256color");
             c.env("COLORTERM", "truecolor");

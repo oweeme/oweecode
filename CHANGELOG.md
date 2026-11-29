@@ -3,6 +3,26 @@
 ## Sin publicar
 
 ### Novedades
+- **Crear proyecto** (pantalla de inicio y botón **+** del Explorador). Hay 17 plantillas con su estructura de carpetas, README, `.gitignore` y pruebas:
+  - Python: básico, FastAPI, Flask y Django;
+  - Node: básico, Express, Vue + Vite, Quasar + Vite y React + Vite;
+  - Go: programa y API con net/http;
+  - Rust: programa, librería y API con Axum;
+  - PHP: MVC simple y API JSON, que funcionan sin Composer;
+  - HTML/CSS/JS.
+
+  La ventana detecta las versiones instaladas de cada lenguaje: sistema, mise, pyenv, uv, nvm, fnm, asdf y rustup. Con la versión elegida:
+  - crea el `.venv` (con uv si está instalado);
+  - fija la versión con `.python-version`, `.nvmrc`, `mise.toml`, `go.mod` o `rust-toolchain.toml`;
+  - prepara el proyecto en la terminal: `git init`, `.venv` + dependencias, `npm install`, `go mod tidy` o `cargo build`.
+
+  Si falta un lenguaje, la ventana muestra el comando para instalarlo y lo ejecuta en la terminal.
+- **▶ Ejecutar archivo** ahora respeta el proyecto. Primero entra en su carpeta, aunque la terminal esté en otro proyecto, y luego:
+  - Python: usa el `.venv` y corre los archivos de un paquete como módulo (`python -m app.main`). Antes fallaba con `ModuleNotFoundError: No module named 'app'`. Las pruebas `test_*.py` se corren con pytest.
+  - Go: `go run .` en un `package main`.
+  - Rust: `cargo run`, `cargo run --bin` o `cargo test`, desde la carpeta que tiene el `Cargo.toml`.
+  - PHP: un sitio con `public/index.php` arranca su servidor.
+- La terminal nueva entra sola en el `.venv` del proyecto, sin escribir nada en pantalla. La vista previa usa el `.venv` (uvicorn, flask, manage.py) y los comandos del `.oweecode.json` de los proyectos creados.
 - **Flujos → Funciones y llamadas:** qué función llama a cuál en todo el proyecto (PHP, JavaScript/TypeScript, Vue, React, Svelte, HTML, Go, Python y Rust, leídos con tree-sitter), con el puente del frontend al backend: `fetch`/`axios`/`http.post`/`$.ajax`/`<form action>`/wrappers propios → ruta (`Router::post`, Laravel, Express, gin/chi/echo/net-http, Flask, FastAPI, Django, axum, actix, Next.js) → controlador, e `invoke('cmd')` → `#[tauri::command]`. Buscador de funciones, rutas y archivos; cadena de llamadas de 1 a 4 niveles; panel con el código y sus llamadas; **✨ Explicar cómo funciona** con la IA configurada. Un proyecto de 2600 archivos se analiza en unos 4 segundos.
 - **Diseño:**
   - una pestaña por archivo que conserva su estado al cambiar de pestaña;

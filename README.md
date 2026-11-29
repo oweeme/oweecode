@@ -60,6 +60,24 @@ Detalle completo en el [CHANGELOG](CHANGELOG.md).
 - **Navegación por teclado**: `↑↓` mover · `Enter` abrir · `→←` expandir/colapsar · `F2` renombrar
 - Reveal automático del archivo activo en el árbol
 
+### 🆕 Crear proyecto
+- Plantillas con estructura de carpetas, README, `.gitignore` y pruebas:
+  - **Python**: básico, FastAPI, Flask, Django;
+  - **Node**: básico, Express, Vue, Quasar, React;
+  - **Go**: programa, API;
+  - **Rust**: programa, librería, Axum;
+  - **PHP**: MVC, API JSON;
+  - **HTML/CSS/JS**.
+- Detecta las versiones instaladas de cada lenguaje: sistema, mise, pyenv, uv, nvm, fnm, asdf, rustup.
+- Usa la versión que elijas:
+  - Python: `.venv` creado con ese intérprete (o con uv);
+  - Node: `.nvmrc` y `engines`;
+  - Go: `go.mod`;
+  - Rust: `rust-toolchain.toml`;
+  - opcional: `mise.toml`.
+- Muestra los archivos y los comandos antes de crear nada. La preparación (`.venv` + dependencias, `npm install`, `go mod tidy`, `cargo build`) se ejecuta en la terminal integrada.
+- Si falta el lenguaje, te da el comando para instalarlo.
+
 ### 💾 Base de datos integrada
 Compatible con **MySQL, MariaDB, PostgreSQL y SQLite** sin instalar nada extra.
 - Explorador visual de tablas y conexiones
@@ -228,6 +246,21 @@ chmod +x OweeCode_*.AppImage
 2. Clic en el ícono de carpeta junto al nombre del proyecto
 3. Selecciona la carpeta raíz de tu proyecto
 4. El árbol de archivos se cargará automáticamente
+
+### Crear un proyecto nuevo
+
+1. En la pantalla de inicio pulsa **Crear proyecto**, o el botón **+** junto al nombre de la carpeta en el Explorador.
+2. Elige el lenguaje y la plantilla, escribe el nombre y la ubicación.
+3. En **Versión** elige el intérprete o compilador. La lista muestra de dónde viene cada uno (sistema, mise, uv, nvm, rustup…) y cuál está activo. Si no hay ninguno, la ventana muestra el comando para instalarlo: pulsa **Instalar**, espera a que termine en la terminal y vuelve a abrir la ventana.
+4. Opciones:
+   - crear el `.venv` con uv;
+   - gestor de paquetes (npm/pnpm/yarn/bun);
+   - módulo de Go;
+   - fijar la versión con mise;
+   - iniciar Git;
+   - preparar ahora.
+5. A la derecha ves los archivos y los comandos que se ejecutarán. Pulsa **Crear proyecto**: se abre la carpeta, el README y el archivo principal, y la terminal prepara el proyecto.
+6. Para ejecutarlo, usa los comandos de la sección *Ejecutar* del README, o **▶** en la vista previa del navegador, que los lee de `.oweecode.json`.
 
 ### Editar archivos
 

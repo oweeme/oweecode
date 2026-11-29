@@ -19,6 +19,8 @@ import { lintKeymap, linter, lintGutter, type Diagnostic } from '@codemirror/lin
 import { oneDark } from '@codemirror/theme-one-dark'
 import { vim } from '@replit/codemirror-vim'
 import { getLangExtension } from '../composables/editorLanguages'
+import { open as openFolderDialog } from '@tauri-apps/plugin-dialog'
+import { openNewProject } from '../composables/newProject'
 import { useEditorStore } from '../composables/useEditorStore'
 import { useFtpStore } from '../composables/useFtpStore'
 import { useI18n, type Locale } from '../composables/useI18n'
@@ -40,6 +42,10 @@ import DesignView from './DesignView.vue'
 import FlowView from './FlowView.vue'
 
 const store = useEditorStore()
+async function pickProjectFolder() {
+  const sel = await openFolderDialog({ directory: true, multiple: false })
+  if (typeof sel === 'string') store.setRootPath(sel)
+}
 const { connectedIds: ftpConnectedIds } = useFtpStore()
 const { t, setLocale, locale } = useI18n()
 const { theme: appTheme } = useAppTheme()
@@ -655,7 +661,17 @@ const openBrowserTabs = computed(() => store.state.tabs.filter(t => t.type === '
           <div class="tip"><kbd>Tab</kbd> {{ t('tipIndent') }}</div>
         </div>
 
-        <p class="welcome-hint">{{ t('welcomeHint') }}</p>
+        <div class="welcome-actions">
+          <button class="welcome-action primary" @click="openNewProject()">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/><path d="M12 11v6M9 14h6"/></svg>
+            {{ t('npTitle') }}
+          </button>
+          <button class="welcome-action" @click="pickProjectFolder">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></svg>
+            {{ t('npOpenFolder') }}
+          </button>
+        </div>
+        <p class="welcome-hint">{{ t('npWelcomeHint') }}</p>
 
         <!-- Language switcher card -->
         <div class="welcome-lang-card">
@@ -941,6 +957,11 @@ kbd {
   font-size: 11px;
   color: var(--fg);
 }
+.welcome-actions { display: flex; gap: 10px; justify-content: center; margin-top: 4px; }
+.welcome-action { display: inline-flex; align-items: center; gap: 7px; padding: 8px 16px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg-dark, #1a1a1d); color: var(--fg); font-size: 13px; cursor: pointer; }
+.welcome-action:hover { background: var(--bg-hover); }
+.welcome-action.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg, #fff); font-weight: 600; }
+.welcome-action.primary:hover { filter: brightness(1.1); }
 .welcome-hint {
   font-size: 12px;
   color: var(--fg-muted);

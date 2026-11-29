@@ -249,6 +249,17 @@ pub struct DevSuggestion {
     pub kind: String,
 }
 
+/// ".venv/bin/" when the project has its own virtual environment, so its python/uvicorn/flask are used.
+fn venv_bin(root: &Path) -> &'static str {
+    if root.join(".venv/bin/python").exists() {
+        ".venv/bin/"
+    } else if root.join("venv/bin/python").exists() {
+        "venv/bin/"
+    } else {
+        ""
+    }
+}
+
 fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap_or_default()
 }
@@ -414,11 +425,34 @@ fn node_suggestions(dir: &Path, root: &Path, out: &mut Vec<DevSuggestion>) {
     }
 }
 
+fn owee_suggestions(root: &Path, out: &mut Vec<DevSuggestion>) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&read(&root.join(".oweecode.json"))) else { return };
+    let kind = v.get("language").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let mut all: Vec<DevSuggestion> = Vec::new();
+    for r in v.get("run").and_then(|x| x.as_array()).into_iter().flatten() {
+        let (Some(label), Some(command)) = (r.get("label").and_then(|x| x.as_str()), r.get("command").and_then(|x| x.as_str())) else { continue };
+        let port = r.get("port").and_then(|x| x.as_u64()).and_then(|p| u16::try_from(p).ok());
+        all.push(DevSuggestion { label: label.into(), command: command.into(), port, note: String::new(), kind: if kind == "web" { "static".into() } else { kind.clone() } });
+    }
+    // the preview wants what serves pages; a project without a server offers only its first command (run, not tests)
+    if all.iter().any(|s| s.port.is_some()) {
+        out.extend(all.into_iter().filter(|s| s.port.is_some()));
+    } else {
+        out.extend(all.into_iter().take(1));
+    }
+}
+
 /// How this project is normally run in development, so the preview can offer "start it and show it".
 #[tauri::command]
 pub fn detect_dev_servers(root: String) -> Vec<DevSuggestion> {
     let root_p = PathBuf::from(&root);
     let mut out: Vec<DevSuggestion> = Vec::new();
+
+    // projects created by OweeCode say how they run (.oweecode.json, written by "Create project")
+    owee_suggestions(&root_p, &mut out);
+    if !out.is_empty() {
+        return out;
+    }
 
     node_suggestions(&root_p, &root_p, &mut out);
     // monorepos: apps/*, packages/*, services/*, web/, frontend/
@@ -467,7 +501,7 @@ pub fn detect_dev_servers(root: String) -> Vec<DevSuggestion> {
     if root_p.join("manage.py").exists() {
         out.push(DevSuggestion {
             label: "Django: runserver".into(),
-            command: "python3 manage.py runserver".into(),
+            command: format!("{}python3 manage.py runserver", venv_bin(&root_p)),
             port: Some(8000),
             note: String::new(),
             kind: "python".into(),
@@ -482,7 +516,7 @@ pub fn detect_dev_servers(root: String) -> Vec<DevSuggestion> {
         if reqs.contains("fastapi") {
             out.push(DevSuggestion {
                 label: "FastAPI: uvicorn".into(),
-                command: "uvicorn main:app --reload".into(),
+                command: format!("{}uvicorn {} --reload", venv_bin(&root_p), if root_p.join("app/main.py").exists() { "app.main:app" } else { "main:app" }),
                 port: Some(8000),
                 note: "Ajustá main:app si tu archivo se llama distinto".into(),
                 kind: "python".into(),
@@ -490,7 +524,7 @@ pub fn detect_dev_servers(root: String) -> Vec<DevSuggestion> {
         } else if reqs.contains("flask") {
             out.push(DevSuggestion {
                 label: "Flask: flask run".into(),
-                command: "flask run --debug".into(),
+                command: format!("{}flask run --debug", venv_bin(&root_p)),
                 port: Some(5000),
                 note: String::new(),
                 kind: "python".into(),
@@ -1199,5 +1233,33 @@ mod adhoc {
                 p.cmdline.chars().take(60).collect::<String>()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod owee_projects {
+    #[test]
+    fn reads_oweecode_json_and_venv() {
+        let d = std::env::temp_dir().join("owee_dev_json");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".venv/bin")).unwrap();
+        std::fs::write(d.join(".oweecode.json"), r#"{"language":"python","run":[{"label":"Servidor","command":".venv/bin/uvicorn app.main:app --reload --port 8000","port":8000},{"label":"Pruebas","command":".venv/bin/python -m pytest"}]}"#).unwrap();
+        let s = super::detect_dev_servers(d.to_string_lossy().to_string());
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].port, Some(8000));
+        assert_eq!(s[0].kind, "python");
+        // without the file: FastAPI found in requirements, run from the project's .venv
+        std::fs::remove_file(d.join(".oweecode.json")).unwrap();
+        std::fs::write(d.join(".venv/bin/python"), "").unwrap();
+        std::fs::write(d.join("requirements.txt"), "fastapi\n").unwrap();
+        std::fs::create_dir_all(d.join("app")).unwrap();
+        std::fs::write(d.join("app/main.py"), "").unwrap();
+        let s = super::detect_dev_servers(d.to_string_lossy().to_string());
+        assert_eq!(s[0].command, ".venv/bin/uvicorn app.main:app --reload");
+        // CLI project: only its first command
+        std::fs::write(d.join(".oweecode.json"), r#"{"language":"go","run":[{"label":"Ejecutar","command":"go run ./cmd/x"},{"label":"Pruebas","command":"go test ./..."}]}"#).unwrap();
+        let s = super::detect_dev_servers(d.to_string_lossy().to_string());
+        assert_eq!(s.iter().map(|x| x.command.as_str()).collect::<Vec<_>>(), ["go run ./cmd/x"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

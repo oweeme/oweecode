@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { openNewProject } from '../composables/newProject'
 import { ref, watch, onMounted, onUnmounted, provide, nextTick } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
@@ -532,6 +533,9 @@ onUnmounted(() => { window.removeEventListener('focus', onWinFocus); window.remo
         <path d="M1.75 1A1.75 1.75 0 000 2.75v10.5C0 14.22.784 15 1.75 15h12.5A1.75 1.75 0 0016 13.25v-8.5A1.75 1.75 0 0014.25 3H7.5L6.34 1.5A1.75 1.75 0 004.99 1H1.75z"/>
       </svg>
       <span class="folder-name" :title="rootInput">{{ rootLabel || t('noFolderOpen') }}</span>
+      <button class="open-folder-btn" @click.stop="openNewProject()" :title="t('npTitle')">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
       <button class="open-folder-btn" @click.stop="pickFolder" :title="t('openFolder')">
         <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
           <path d="M1 3.5A1.5 1.5 0 012.5 2h2.764c.958 0 1.76.56 2.311 1.184C7.985 3.648 8.48 4 9 4h4.5A1.5 1.5 0 0115 5.5v1h1v1h-1v5.5A1.5 1.5 0 0113.5 14h-11A1.5 1.5 0 011 12.5v-9z"/>
@@ -552,6 +556,10 @@ onUnmounted(() => { window.removeEventListener('focus', onWinFocus); window.remo
           <path d="M1 3.5A1.5 1.5 0 012.5 2h2.764c.958 0 1.76.56 2.311 1.184C7.985 3.648 8.48 4 9 4h4.5A1.5 1.5 0 0115 5.5v1h1v1h-1v5.5A1.5 1.5 0 0113.5 14h-11A1.5 1.5 0 011 12.5v-9z"/>
         </svg>
         {{ t('openFolder') }}
+      </button>
+      <button class="open-folder-big" @click="openNewProject()">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+        {{ t('npTitle') }}
       </button>
       <p class="empty-hint">{{ t('pathManualHint') }}</p>
       <div class="path-input-wrap" @click.stop>

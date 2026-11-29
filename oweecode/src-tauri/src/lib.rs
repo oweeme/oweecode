@@ -35,6 +35,7 @@ mod remote;
 mod secrets;
 mod tools;
 mod codegraph;
+mod scaffold;
 mod util;
 
 use agent::*;
@@ -234,6 +235,8 @@ pub fn run() {
             flow_run_command,
             detect_mobile_project,
             project_doctor,
+            scaffold::detect_toolchains,
+            scaffold::scaffold_project,
             list_listening_ports,
             detect_dev_servers,
             static_server_start,

@@ -1,0 +1,250 @@
+<script setup lang="ts">
+// "Create project": pick a language and template, the language version installed on this machine, and options
+// (.venv with uv, package manager, git…). Shows the folders and commands before creating anything; the files are
+// written by Rust (scaffold_project) and the setup runs in the terminal so every step is visible.
+import { computed, onMounted, ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { useEditorStore } from '../composables/useEditorStore'
+import { useI18n } from '../composables/useI18n'
+import { newProject as np } from '../composables/newProject'
+import { buildProject, fileTree, installHints, LANGS, setupCommand, slug, TEMPLATES, type Lang, type Toolchain, type ToolVersion } from '../composables/projectTemplates'
+
+const { t } = useI18n()
+const store = useEditorStore()
+const detecting = ref(false)
+const creating = ref(false)
+const error = ref('')
+const otherVersion = ref('')
+
+async function detect() {
+  detecting.value = true
+  try { np.toolchains = await invoke<Toolchain[]>('detect_toolchains') } catch (e) { error.value = String(e) } finally { detecting.value = false }
+}
+
+async function defaultParent() {
+  if (np.parent) return
+  const saved = localStorage.getItem('owee_np_parent')
+  if (saved) { np.parent = saved; return }
+  const home = await invoke<string>('get_home_dir').catch(() => '')
+  const root = store.state.rootPath
+  if (root && root.includes('/')) { np.parent = root.slice(0, root.lastIndexOf('/')) || home; return }
+  for (const d of ['Dev', 'dev', 'Projects', 'Proyectos', 'Code', 'code']) {
+    try { await invoke('list_dir', { path: `${home}/${d}` }); np.parent = `${home}/${d}`; return } catch { /* not there */ }
+  }
+  np.parent = home
+}
+
+onMounted(() => { defaultParent(); detect() })
+
+const chain = computed(() => np.toolchains?.find(c => c.lang === np.lang) ?? null)
+const versions = computed<ToolVersion[]>(() => chain.value?.versions ?? [])
+const tools = computed(() => chain.value?.tools ?? [])
+const version = computed<ToolVersion | null>(() => {
+  const v = versions.value
+  return v.find(x => x.path === np.version[np.lang]) ?? v.find(x => x.active) ?? v[0] ?? null
+})
+const templates = computed(() => TEMPLATES.filter(x => x.lang === np.lang))
+const needsVersion = computed(() => np.lang !== 'web')
+const pms = computed(() => ['npm', 'pnpm', 'yarn', 'bun'].filter(x => tools.value.includes(x)))
+const useUv = computed(() => np.lang === 'python' && np.uv && tools.value.includes('uv'))
+
+function pickLang(l: Lang) {
+  np.lang = l
+  if (!templates.value.some(x => x.id === np.template)) np.template = templates.value[0].id
+}
+watch(pms, list => { if (list.length && !list.includes(np.pm)) np.pm = list[0] }, { immediate: true })
+
+const dir = computed(() => (np.parent ? `${np.parent.replace(/\/+$/, '')}/${slug(np.name || 'proyecto')}` : ''))
+const plan = computed(() => {
+  try {
+    return buildProject({
+      name: np.name || 'proyecto', dir: dir.value, template: np.template, version: needsVersion.value ? version.value : null,
+      git: np.git, install: np.install, pm: np.pm, uv: useUv.value, module: np.module, mise: np.mise && tools.value.includes('mise'),
+    }, chain.value)
+  } catch (e) { return null }
+})
+const tree = computed(() => (plan.value ? fileTree(plan.value.files) : []))
+const hints = computed(() => installHints(np.lang, tools.value))
+const otherHints = computed(() => (otherVersion.value.trim() ? installHints(np.lang, tools.value, otherVersion.value) : []))
+const venvBroken = computed(() => np.lang === 'python' && !useUv.value && version.value && !version.value.venv)
+const missing = computed(() => needsVersion.value && !!np.toolchains && !versions.value.length)
+// card text: np_py_fastapi, np_node_vue…
+const tplDesc = (id: string) => t(('np_' + id.replace(/-/g, '_')) as Parameters<typeof t>[0])
+const sourceLabel = (v: ToolVersion) => (v.source === 'system' ? t('npSystem') : v.source)
+
+async function pickParent() {
+  const sel = await openDialog({ directory: true, multiple: false, defaultPath: np.parent || undefined, title: t('npWhere') })
+  if (typeof sel === 'string') np.parent = sel
+}
+
+function runInTerminal(cmd: string) {
+  np.open = false
+  window.dispatchEvent(new CustomEvent('owee-run', { detail: cmd }))
+}
+
+async function create() {
+  error.value = ''
+  if (!np.name.trim()) { error.value = t('npNameBad'); return }
+  if (!plan.value || !dir.value) return
+  creating.value = true
+  try {
+    const p = plan.value
+    await invoke('scaffold_project', { dir: dir.value, files: p.files.map(f => ({ path: f.path, content: f.content, exec: !!f.exec })) })
+    localStorage.setItem('owee_np_parent', np.parent)
+    store.setRootPath(dir.value)
+    await store.openFile(`${dir.value}/README.md`)
+    if (p.open !== 'README.md') await store.openFile(`${dir.value}/${p.open}`)
+    if (p.setup.length) window.dispatchEvent(new CustomEvent('owee-run', { detail: setupCommand(dir.value, p.setup) }))
+    np.name = ''
+    np.open = false
+  } catch (e) {
+    error.value = String(e)
+  } finally {
+    creating.value = false
+  }
+}
+</script>
+
+<template>
+  <Teleport to="body">
+    <div class="np-overlay" @click.self="np.open = false" @keydown.esc="np.open = false">
+      <div class="np-box" role="dialog" :aria-label="t('npTitle')">
+        <div class="np-head">
+          <span>{{ t('npTitle') }}</span>
+          <button class="np-x" :title="t('npCancel')" @click="np.open = false">✕</button>
+        </div>
+
+        <div class="np-body">
+          <!-- languages -->
+          <nav class="np-langs">
+            <button v-for="l in LANGS" :key="l.id" class="np-lang" :class="{ on: np.lang === l.id }" @click="pickLang(l.id)">
+              <span class="np-dot" :style="{ background: l.color }" />
+              <span class="np-lname">{{ l.name }}</span>
+              <small v-if="l.id !== 'web' && np.toolchains" class="np-lver" :class="{ none: !np.toolchains.find(c => c.lang === l.id)?.versions.length }">
+                {{ np.toolchains.find(c => c.lang === l.id)?.versions[0]?.version.split(' ')[0] ?? '—' }}
+              </small>
+            </button>
+          </nav>
+
+          <!-- form -->
+          <div class="np-form">
+            <div class="np-label">{{ t('npTemplate') }}</div>
+            <div class="np-tpls">
+              <button v-for="x in templates" :key="x.id" class="np-tpl" :class="{ on: np.template === x.id }" @click="np.template = x.id">
+                <b>{{ x.name }}</b>
+                <span>{{ tplDesc(x.id) }}</span>
+              </button>
+            </div>
+
+            <label class="np-label" for="np-name">{{ t('npName') }}</label>
+            <input id="np-name" v-model="np.name" class="np-input" :placeholder="t('npNamePh')" autofocus @keydown.enter="create" />
+
+            <div class="np-label">{{ t('npWhere') }}</div>
+            <div class="np-row">
+              <input v-model="np.parent" class="np-input" spellcheck="false" />
+              <button class="np-btn" @click="pickParent">{{ t('npPick') }}</button>
+            </div>
+            <div v-if="dir" class="np-note mono">{{ dir }}</div>
+
+            <template v-if="needsVersion">
+              <div class="np-label">
+                {{ t('npVersion') }}
+                <button class="np-link" :disabled="detecting" @click="detect">↻ {{ detecting ? t('npDetecting') : t('npRedetect') }}</button>
+              </div>
+              <div v-if="!np.toolchains" class="np-note">{{ t('npDetecting') }}</div>
+              <select v-else-if="versions.length" class="np-input" :value="version?.path" @change="np.version[np.lang] = ($event.target as HTMLSelectElement).value">
+                <option v-for="v in versions" :key="v.path" :value="v.path">
+                  {{ v.version }} · {{ sourceLabel(v) }}{{ v.active ? ' · ' + t('npActive') : '' }}{{ v.source !== 'rustup' ? ' — ' + v.path : '' }}
+                </option>
+              </select>
+              <div v-if="missing" class="np-warn">
+                {{ t('npNone', { lang: LANGS.find(l => l.id === np.lang)!.name }) }}
+                <div v-for="h in hints" :key="h" class="np-cmd"><code>{{ h }}</code><button class="np-btn sm" @click="runInTerminal(h)">{{ t('npInstall') }}</button></div>
+                <div class="np-note">{{ t('npInstallNote') }}</div>
+              </div>
+              <details v-else-if="np.toolchains" class="np-other">
+                <summary>{{ t('npOther') }}</summary>
+                <div class="np-row"><input v-model="otherVersion" class="np-input" :placeholder="np.lang === 'rust' ? 'nightly, 1.82…' : np.lang === 'node' ? '22, 24…' : '3.13…'" /></div>
+                <div v-for="h in otherHints" :key="h" class="np-cmd"><code>{{ h }}</code><button class="np-btn sm" @click="runInTerminal(h)">{{ t('npInstall') }}</button></div>
+                <div class="np-note">{{ t('npInstallNote') }}</div>
+              </details>
+              <div v-if="venvBroken" class="np-warn">
+                {{ t('npVenvMissing') }}
+                <div class="np-cmd"><code>sudo apt install python3-venv</code><button class="np-btn sm" @click="runInTerminal('sudo apt install python3-venv')">{{ t('npInstall') }}</button></div>
+              </div>
+            </template>
+
+            <div class="np-opts">
+              <label v-if="np.lang === 'python' && tools.includes('uv')"><input v-model="np.uv" type="checkbox" /> {{ t('npUv') }}</label>
+              <label v-if="np.lang === 'node' && pms.length > 1" class="np-inline">{{ t('npPm') }}
+                <select v-model="np.pm" class="np-input sm"><option v-for="p in pms" :key="p">{{ p }}</option></select>
+              </label>
+              <label v-if="np.lang === 'go'" class="np-inline">{{ t('npModule') }}
+                <input v-model="np.module" class="np-input sm" :placeholder="slug(np.name || 'proyecto')" spellcheck="false" />
+              </label>
+              <label v-if="['python', 'node', 'go'].includes(np.lang) && tools.includes('mise') && version?.source === 'mise'"><input v-model="np.mise" type="checkbox" /> {{ t('npMise') }}</label>
+              <label><input v-model="np.git" type="checkbox" /> {{ t('npGit') }}</label>
+              <label v-if="np.lang !== 'web'"><input v-model="np.install" type="checkbox" /> {{ t('npDeps') }}</label>
+            </div>
+          </div>
+
+          <!-- preview -->
+          <aside class="np-prev">
+            <div class="np-label">{{ t('npFiles', { n: plan?.files.filter(f => !f.path.endsWith('/')).length ?? 0 }) }}</div>
+            <pre class="np-tree">{{ slug(np.name || 'proyecto') }}/
+{{ tree.map(l => '  ' + l).join('\n') }}</pre>
+            <div class="np-label">{{ t('npSetup') }}</div>
+            <pre v-if="plan?.setup.length" class="np-tree cmds">{{ plan.setup.join('\n') }}</pre>
+            <div v-else class="np-note">{{ missing && np.install ? t('npNoVersionNote') : t('npNoSetup') }}</div>
+            <div class="np-label">{{ t('npRun') }}</div>
+            <div v-for="r in plan?.run ?? []" :key="r.command" class="np-run"><span>{{ r.label }}</span><code>{{ r.command }}</code></div>
+          </aside>
+        </div>
+
+        <div class="np-foot">
+          <span class="np-err">{{ error }}</span>
+          <button class="np-btn" @click="np.open = false">{{ t('npCancel') }}</button>
+          <button class="np-btn primary" :disabled="creating || !np.name.trim() || !np.parent" @click="create">{{ creating ? t('npCreating') : t('npCreate') }}</button>
+        </div>
+      </div>
+    </div>
+  </Teleport>
+</template>
+
+<style scoped>
+.np-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 400; display: flex; align-items: center; justify-content: center; }
+.np-box { width: 1060px; max-width: 96vw; height: 680px; max-height: 92vh; display: flex; flex-direction: column; background: var(--bg-dark, #141416); border: 1px solid var(--border); border-radius: 10px; color: var(--fg); box-shadow: 0 16px 48px rgba(0,0,0,.6); }
+.np-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; font-weight: 600; border-bottom: 1px solid var(--border); }
+.np-x { background: none; border: none; color: var(--fg-muted); font-size: 15px; cursor: pointer; }
+.np-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 190px 1fr 300px; }
+.np-langs { border-right: 1px solid var(--border); padding: 10px 8px; display: flex; flex-direction: column; gap: 2px; overflow: auto; }
+.np-lang { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 6px; background: none; border: none; color: var(--fg); cursor: pointer; text-align: left; font-size: 12.5px; }
+.np-lang:hover { background: var(--bg-hover); } .np-lang.on { background: var(--bg-hover); box-shadow: inset 2px 0 0 var(--accent); }
+.np-dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+.np-lname { flex: 1; } .np-lver { color: #3fb950; font-size: 10.5px; } .np-lver.none { color: var(--fg-muted); }
+.np-form { padding: 12px 16px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.np-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--fg-muted); margin-top: 8px; display: flex; align-items: center; gap: 8px; }
+.np-tpls { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; }
+.np-tpl { text-align: left; background: var(--bg-darkest, #0e0e10); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; color: var(--fg); cursor: pointer; display: flex; flex-direction: column; gap: 3px; }
+.np-tpl b { font-size: 12.5px; } .np-tpl span { font-size: 11px; color: var(--fg-muted); line-height: 1.35; }
+.np-tpl:hover { border-color: var(--fg-muted); } .np-tpl.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.np-input { background: var(--bg-darkest, #0e0e10); border: 1px solid var(--border); color: var(--fg); border-radius: 5px; padding: 6px 8px; font-size: 12.5px; width: 100%; box-sizing: border-box; }
+.np-input:focus { outline: none; border-color: var(--accent); } .np-input.sm { width: auto; padding: 3px 6px; margin-left: 6px; }
+.np-row { display: flex; gap: 6px; }
+.np-note { font-size: 11px; color: var(--fg-muted); } .mono, .np-tree, code { font-family: var(--font-mono, monospace); }
+.np-btn { background: none; border: 1px solid var(--border); color: var(--fg); font-size: 12px; padding: 5px 12px; border-radius: 5px; cursor: pointer; white-space: nowrap; }
+.np-btn:hover:not(:disabled) { background: var(--bg-hover); } .np-btn:disabled { opacity: .5; cursor: default; }
+.np-btn.sm { font-size: 11px; padding: 2px 8px; } .np-btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg, #fff); font-weight: 600; }
+.np-link { background: none; border: none; color: var(--accent); font-size: 10.5px; cursor: pointer; text-transform: none; letter-spacing: 0; }
+.np-warn { background: #e5a50a18; border: 1px solid #e5a50a55; border-radius: 6px; padding: 8px 10px; font-size: 12px; display: flex; flex-direction: column; gap: 5px; }
+.np-cmd { display: flex; align-items: center; gap: 8px; } .np-cmd code { flex: 1; background: var(--bg-darkest, #0e0e10); padding: 3px 6px; border-radius: 4px; font-size: 11px; word-break: break-all; }
+.np-other { font-size: 12px; } .np-other summary { cursor: pointer; color: var(--fg-muted); font-size: 11.5px; margin: 2px 0 6px; } .np-other > * + * { margin-top: 5px; }
+.np-opts { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; font-size: 12.5px; } .np-opts label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.np-prev { border-left: 1px solid var(--border); padding: 4px 12px 12px; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+.np-tree { margin: 0; background: var(--bg-darkest, #0e0e10); border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-size: 11.5px; line-height: 1.45; white-space: pre; overflow: auto; max-height: 300px; }
+.np-tree.cmds { white-space: pre-wrap; word-break: break-all; color: #3fb950; max-height: 140px; }
+.np-run { font-size: 11px; display: flex; flex-direction: column; gap: 2px; margin-bottom: 4px; } .np-run span { color: var(--fg-muted); } .np-run code { word-break: break-all; }
+.np-foot { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); }
+.np-err { flex: 1; color: #f85149; font-size: 12px; }
+</style>
