@@ -8,6 +8,12 @@ export interface ContainerInfo {
   ports: string
   created: string
   running: boolean
+  /** compose project, its folder and service ('' when the container is not from compose) */
+  compose_project: string
+  compose_dir: string
+  compose_service: string
+  /** oweecode.project label (containers the agent created) */
+  project_label: string
 }
 
 export interface PodContainerInfo {

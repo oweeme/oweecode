@@ -83,6 +83,25 @@ Detalle completo en el [CHANGELOG](CHANGELOG.md).
   - genera `Containerfile`, `compose.yaml` y `devcontainer.json`;
   - ▶ Ejecutar y la vista previa corren dentro del contenedor.
 
+### 📦 Contenedores y proyectos compose
+- Un **pod** de Podman agrupa contenedores que comparten la red: se hablan por `localhost`, se encienden juntos y se puede exportar a Kubernetes.
+- Un **proyecto compose** (lo que crea OweeCode) son contenedores separados en una red común, que se encuentran por nombre (`mysql:3306`). Funciona igual con Podman y con Docker.
+- El panel muestra cada proyecto compose en una tarjeta con:
+  - **▶ Levantar**, **■ Detener**, **↻** reiniciar y **⟳** reconstruir;
+  - **≣** logs, **>_** terminal dentro de la app y **📂** abrir su carpeta;
+  - sus puertos: 🌐 abre la web, 🗄 copia la dirección de la base de datos.
+
+**Combinaciones habituales** (en Crear proyecto):
+
+| Quiero | Plantilla | Dónde se ejecuta | Marcar |
+|---|---|---|---|
+| PHP + MySQL | PHP | En un contenedor | MySQL |
+| Go + MySQL | Go API | En un contenedor (o en tu computadora) | MySQL |
+| Python + PostgreSQL | FastAPI / Flask | Cualquiera | PostgreSQL |
+| Tkinter + MySQL | Tkinter (escritorio) | En esta computadora | MySQL (queda en contenedor) |
+
+Para probar la conexión, abre `/api/db` o ejecuta el comando «Probar la base de datos» del README del proyecto.
+
 ### 💾 Base de datos integrada
 Compatible con **MySQL, MariaDB, PostgreSQL y SQLite** sin instalar nada extra.
 - Explorador visual de tablas y conexiones

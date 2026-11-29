@@ -114,6 +114,12 @@ pub struct ContainerInfo {
     pub ports: String,
     pub created: String,
     pub running: bool,
+    /// compose project this container belongs to ("" when none), its folder and service
+    pub compose_project: String,
+    pub compose_dir: String,
+    pub compose_service: String,
+    /// `oweecode.project` label (containers the agent created)
+    pub project_label: String,
 }
 
 #[tauri::command]
@@ -140,6 +146,10 @@ fn parse_ps_output(out: &str) -> Vec<ContainerInfo> {
             status,
             ports: parts[4].to_string(),
             created: parts[5].to_string(),
+            compose_project: String::new(),
+            compose_dir: String::new(),
+            compose_service: String::new(),
+            project_label: String::new(),
         });
     }
     list
@@ -157,7 +167,43 @@ pub async fn container_list(all: bool) -> Result<Vec<ContainerInfo>, String> {
     args.push("--format");
     args.push(PS_FORMAT);
     let out = run_container_cmd(&runtime, &args).await?;
-    Ok(parse_ps_output(&out))
+    let mut list = parse_ps_output(&out);
+    annotate(&runtime, &mut list).await;
+    Ok(list)
+}
+
+/// Fills the compose project / folder / service and the OweeCode project label of each container
+/// (`inspect` reads Config.Labels the same way in Podman and Docker; `ps` formats labels differently).
+async fn annotate(runtime: &str, list: &mut [ContainerInfo]) {
+    if list.is_empty() {
+        return;
+    }
+    let fmt = "{{.Id}}\t{{index .Config.Labels \"com.docker.compose.project\"}}\t{{index .Config.Labels \"com.docker.compose.project.working_dir\"}}\t{{index .Config.Labels \"com.docker.compose.service\"}}\t{{index .Config.Labels \"oweecode.project\"}}";
+    let mut args: Vec<&str> = vec!["inspect", "--format", fmt];
+    let ids: Vec<String> = list.iter().map(|c| c.id.clone()).collect();
+    args.extend(ids.iter().map(|s| s.as_str()));
+    let Ok(out) = run_container_cmd(runtime, &args).await else {
+        return;
+    };
+    for line in out.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 5 {
+            continue;
+        }
+        let clean = |v: &str| {
+            if v == "<no value>" {
+                String::new()
+            } else {
+                v.trim().to_string()
+            }
+        };
+        if let Some(c) = list.iter_mut().find(|c| f[0].starts_with(&c.id)) {
+            c.compose_project = clean(f[1]);
+            c.compose_dir = clean(f[2]);
+            c.compose_service = clean(f[3]);
+            c.project_label = clean(f[4]);
+        }
+    }
 }
 
 /// Same as `container_list` but scoped to containers the agent created for a
@@ -171,18 +217,72 @@ pub async fn container_list_for_project(
     root: String,
     all: bool,
 ) -> Result<Vec<ContainerInfo>, String> {
-    let runtime = detect_container_runtime().await?;
-    let filter = format!("label=oweecode.project={}", root);
-    let mut args: Vec<&str> = vec!["ps"];
-    if all {
-        args.push("-a");
+    let list = container_list(all).await?;
+    let root = root.trim_end_matches('/').to_string();
+    let inside = |d: &str| !d.is_empty() && (d == root || d.starts_with(&format!("{root}/")));
+    // the agent's containers (label) and the compose projects that live in this folder
+    Ok(list
+        .into_iter()
+        .filter(|c| c.project_label == root || inside(&c.compose_dir))
+        .collect())
+}
+
+/// Runs compose for the project in `dir`: up (in the background), stop, down, restart, pull, or rebuild
+/// (up --build). Uses the compose the machine has (podman compose, podman-compose, docker compose…).
+#[tauri::command]
+pub async fn compose_action(dir: String, action: String) -> Result<String, String> {
+    let args: &[&str] = match action.as_str() {
+        "up" => &["up", "-d"],
+        "rebuild" => &["up", "-d", "--build"],
+        "stop" => &["stop"],
+        "down" => &["down"],
+        "restart" => &["restart"],
+        "pull" => &["pull"],
+        _ => return Err(format!("Acción de compose desconocida: {action}")),
+    };
+    let compose = crate::scaffold::container_tools().await.compose;
+    if compose.is_empty() {
+        return Err("No encontré compose (podman compose, podman-compose o docker compose)".into());
     }
-    args.push("--filter");
-    args.push(&filter);
-    args.push("--format");
-    args.push(PS_FORMAT);
-    let out = run_container_cmd(&runtime, &args).await?;
-    Ok(parse_ps_output(&out))
+    let mut parts = compose.split_whitespace();
+    let bin = parts.next().unwrap_or_default().to_string();
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(parts)
+        .args(args)
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::null());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(p) = crate::util::resolve_login_shell_path().await {
+        cmd.env("PATH", p.trim());
+    }
+    let out = tokio::time::timeout(std::time::Duration::from_secs(900), cmd.output())
+        .await
+        .map_err(|_| "compose tardó más de 15 minutos".to_string())?
+        .map_err(|e| format!("No se pudo ejecutar {compose}: {e}"))?;
+    // podman compose prints a banner about its provider: not useful here
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .lines()
+    .filter(|l| !l.contains("Executing external compose provider"))
+    .collect::<Vec<_>>()
+    .join("\n");
+    if out.status.success() {
+        Ok(text)
+    } else {
+        Err(text
+            .trim()
+            .lines()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
 }
 
 #[tauri::command]
@@ -1065,4 +1165,63 @@ pub async fn pod_import(manifest_path: String, app: tauri::AppHandle) -> Result<
     }
 
     Ok(manifest.pod_name)
+}
+
+#[cfg(test)]
+mod compose_adhoc {
+    #[tokio::test]
+    #[ignore]
+    async fn list_compose() {
+        for c in super::container_list(true).await.unwrap() {
+            if !c.compose_project.is_empty() {
+                println!(
+                    "{} | {} | {} | {} | {}",
+                    c.name, c.compose_project, c.compose_service, c.compose_dir, c.ports
+                );
+            }
+        }
+        if let Ok(root) = std::env::var("OWEE_ROOT") {
+            println!(
+                "project: {:?}",
+                super::container_list_for_project(root, true)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod compose_actions_adhoc {
+    #[tokio::test]
+    #[ignore]
+    async fn up_stop_down() {
+        let Ok(dir) = std::env::var("OWEE_COMPOSE_DIR") else {
+            return;
+        };
+        for a in ["up", "restart", "stop", "up", "down"] {
+            let r = super::compose_action(dir.clone(), a.into()).await;
+            let n = super::container_list(true)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.compose_dir == dir)
+                .map(|c| {
+                    format!(
+                        "{}:{}",
+                        c.compose_service,
+                        if c.running { "up" } else { "off" }
+                    )
+                })
+                .collect::<Vec<_>>();
+            println!("{a:>8} ok={} {:?}", r.is_ok(), n);
+        }
+        println!(
+            "bad action -> {:?}",
+            super::compose_action(dir, "rm -rf".into()).await.err()
+        );
+    }
 }

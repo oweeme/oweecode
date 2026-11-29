@@ -324,6 +324,7 @@ async function runFile() {
   // projects created in container mode run inside their compose service
   let compose = ''
   try { const j = JSON.parse(await invoke<string>('open_file', { path: `${root}/.oweecode.json` })); if (j.runtime === 'container') compose = String(j.compose || 'podman compose') } catch { /* not an OweeCode project */ }
+  if (compose.startsWith('podman')) await invoke('podman_socket_ensure').catch(() => '')
   const cmd = await runCommandFor({ file: tab.path, root, lang: tab.language, content: tab.content, has: p => pathExists(p, cache), compose })
   if (!cmd) return
   openPanel()

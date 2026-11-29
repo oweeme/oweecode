@@ -18,6 +18,8 @@ pub struct ToolVersion {
     pub venv: bool,
     /// the one a plain `python3` / `node` / `go` / `php` (or rustup's default) runs today
     pub active: bool,
+    /// Python only: `import tkinter` works (Ubuntu/Debian need python3-tk)
+    pub tk: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -177,6 +179,14 @@ async fn versions_of(
         } else {
             false
         };
+        let tk = if python {
+            run_out(&c, &["-c", "import tkinter"], path)
+                .await
+                .map(|r| r.0)
+                .unwrap_or(false)
+        } else {
+            false
+        };
         if out
             .iter()
             .any(|v| v.version == version && v.source == source_of(&c))
@@ -189,6 +199,7 @@ async fn versions_of(
             source: source_of(&c).into(),
             venv,
             active,
+            tk,
         });
     }
     // newest first
@@ -310,6 +321,7 @@ pub async fn detect_toolchains() -> Vec<Toolchain> {
                     source: "rustup".into(),
                     venv: false,
                     active: line.contains("default"),
+                    tk: false,
                 });
             }
         }
@@ -373,11 +385,48 @@ pub struct ContainerTools {
     pub images: Vec<String>,
 }
 
+/// `podman compose` with the docker-compose provider talks to Podman's API socket. systemd keeps
+/// `podman.socket` "listening" even when its file was removed (e.g. /run/user/UID/podman recreated),
+/// and then every compose command fails with "failed to connect to the docker API". This puts it back:
+/// returns "" when the socket is fine (or not needed), or what went wrong.
+#[tauri::command]
+pub async fn podman_socket_ensure() -> String {
+    let path = login_path().await;
+    let Some(podman) = in_path(&path, "podman") else {
+        return String::new();
+    };
+    let Some((true, out)) = run_out(
+        &podman,
+        &["info", "--format", "{{.Host.RemoteSocket.Path}}"],
+        &path,
+    )
+    .await
+    else {
+        return String::new();
+    };
+    let sock = out.trim().trim_start_matches("unix://").to_string();
+    if sock.is_empty() || Path::new(&sock).exists() {
+        return String::new();
+    }
+    if let Some(systemctl) = in_path(&path, "systemctl") {
+        let _ = run_out(&systemctl, &["--user", "restart", "podman.socket"], &path).await;
+        for _ in 0..20 {
+            if Path::new(&sock).exists() {
+                return String::new();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    format!("El socket de Podman ({sock}) no está activo: ejecuta  systemctl --user enable --now podman.socket")
+}
+
 /// Which container engine and compose this machine has, for the "Container" mode of Create project.
 #[tauri::command]
 pub async fn container_tools() -> ContainerTools {
     let path = login_path().await;
     let mut t = ContainerTools::default();
+    // compose through Podman needs its API socket: bring it back if it vanished
+    let _ = podman_socket_ensure().await;
     for engine in ["podman", "docker"] {
         let Some(bin) = in_path(&path, engine) else {
             continue;
@@ -638,5 +687,14 @@ mod tests {
                 t.tools
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod socket_adhoc {
+    #[tokio::test]
+    #[ignore]
+    async fn repairs_socket() {
+        println!("ensure -> {:?}", super::podman_socket_ensure().await);
     }
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, computed, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { save as saveDialog, open as openDialog } from '@tauri-apps/plugin-dialog'
 import { listen } from '@tauri-apps/api/event'
@@ -11,6 +11,7 @@ import PodFormModal from './PodFormModal.vue'
 import ContainerRow from './ContainerRow.vue'
 import PodmanSetup from './PodmanSetup.vue'
 import PodExportModal from './PodExportModal.vue'
+import { COMPOSE_FILES, groupCompose, mainService, type ComposeGroup, type PortLink } from '../composables/composeGroups'
 
 interface PortMapping { host: string; container: string; protocol: string }
 interface VolumeMapping { host: string; container: string }
@@ -56,7 +57,61 @@ const visibleContainers = computed(() =>
 // which reports full ids, while `container ps` truncates — name is the only
 // field guaranteed to line up between the two).
 const podMemberNames = computed(() => new Set(pods.value.flatMap(p => p.containers.map(c => c.name))))
-const standaloneContainers = computed(() => visibleContainers.value.filter(c => !podMemberNames.value.has(c.name)))
+const standaloneContainers = computed(() => visibleContainers.value.filter(c => !podMemberNames.value.has(c.name) && !c.compose_project))
+
+// ── compose projects: one card per project with actions for the whole group ──
+const composeGroups = computed(() => groupCompose(visibleContainers.value))
+const composeCmd = ref('')
+const composeBusy = ref('')          // "<dir>|<action>"
+const composeMsg = ref('')
+const copiedPort = ref(0)
+const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
+async function ensureCompose() {
+  if (!composeCmd.value) composeCmd.value = (await invoke<{ compose: string }>('container_tools').catch(() => ({ compose: '' }))).compose
+  return composeCmd.value
+}
+async function composeDo(dir: string, action: string, label: string) {
+  if (action === 'down' && !confirm(t('cmpDownConfirm', { name: label }))) return
+  composeBusy.value = `${dir}|${action}`
+  actionError.value = ''; composeMsg.value = ''
+  try {
+    await invoke<string>('compose_action', { dir, action })
+    composeMsg.value = t('cmpDone', { name: label })
+    setTimeout(() => { composeMsg.value = '' }, 3000)
+  } catch (e) { actionError.value = String(e) }
+  finally { composeBusy.value = ''; refresh() }
+}
+const isBusy = (dir: string, action?: string) => (action ? composeBusy.value === `${dir}|${action}` : composeBusy.value.startsWith(`${dir}|`))
+function runInTerminal(cmd: string) { window.dispatchEvent(new CustomEvent('owee-run', { detail: cmd })) }
+async function composeLogs(g: ComposeGroup) {
+  const c = await ensureCompose()
+  if (c) runInTerminal(`cd ${q(g.dir)} && ${c} logs -f --tail 100`)
+}
+async function composeShell(g: ComposeGroup) {
+  const c = await ensureCompose()
+  if (c) runInTerminal(`cd ${q(g.dir)} && ${c} exec ${mainService(g)} sh -c 'command -v bash >/dev/null && exec bash || exec sh'`)
+}
+function openPort(p: PortLink) {
+  if (p.web) { store.openBrowserTab(`http://${p.host}:${p.hostPort}`); return }
+  // a database: copy host:port for the Database panel or any client
+  navigator.clipboard.writeText(`${p.host === 'localhost' ? '127.0.0.1' : p.host}:${p.hostPort}`).catch(() => {})
+  copiedPort.value = p.hostPort
+  setTimeout(() => { if (copiedPort.value === p.hostPort) copiedPort.value = 0 }, 1500)
+}
+const shortDir = (d: string) => d.replace(/^\/home\/[^/]+/, '~')
+
+// the open folder has a compose file but nothing of it is running or created yet
+const rootCompose = ref('')
+async function checkRootCompose() {
+  rootCompose.value = ''
+  const root = store.state.rootPath
+  if (!root) return
+  try {
+    const names = (await invoke<{ name: string }[]>('list_dir', { path: root, showHidden: true })).map(e => e.name)
+    rootCompose.value = COMPOSE_FILES.find(f => names.includes(f)) ?? ''
+  } catch { /* no folder */ }
+}
+const rootHasGroup = computed(() => composeGroups.value.some(g => g.dir === store.state.rootPath))
 
 // Pod cards render full ContainerRow entries (ports, image, status, all the
 // same actions as a standalone container) rather than bare name pills, so
@@ -87,6 +142,7 @@ async function refresh() {
       ? await invoke<PodInfo[]>('pod_list_for_project', { root: store.state.rootPath })
       : await invoke<PodInfo[]>('pod_list')
     runtimeError.value = ''
+    checkRootCompose()
   } catch (e: any) {
     runtimeError.value = String(e)
     containers.value = []
@@ -274,6 +330,8 @@ async function onFormSaved() {
 }
 
 onMounted(refresh)
+// another project opened: offer to start its compose file
+watch(() => store.state.rootPath, () => checkRootCompose())
 </script>
 
 <template>
@@ -382,11 +440,75 @@ onMounted(refresh)
       </div>
     </div>
 
+    <!-- compose projects -->
+    <div v-if="composeGroups.length || (rootCompose && !rootHasGroup)" class="ctr-pods">
+      <div class="ctr-pods-title">{{ t('cmpTitle') }}</div>
+      <div v-if="composeMsg" class="ctr-ok">{{ composeMsg }}</div>
+
+      <div v-if="rootCompose && !rootHasGroup" class="ctr-pod-card cmp-card cmp-new">
+        <div class="ctr-pod-head">
+          <span class="ctr-dot" />
+          <span class="ctr-pod-name">{{ store.state.rootPath.split('/').pop() }} <small class="cmp-file">{{ rootCompose }}</small></span>
+          <button class="cmp-btn primary" :disabled="isBusy(store.state.rootPath)" @click="composeDo(store.state.rootPath, 'up', store.state.rootPath.split('/').pop()!)">
+            <span v-if="isBusy(store.state.rootPath, 'up')" class="ctr-spin" /> ▶ {{ isBusy(store.state.rootPath, 'up') ? t('cmpStarting') : t('cmpUp') }}
+          </button>
+        </div>
+        <div class="cmp-hint">{{ t('cmpNotRunning') }}</div>
+      </div>
+
+      <div v-for="g in composeGroups" :key="g.project + g.dir" class="ctr-pod-card cmp-card">
+        <div class="ctr-pod-head">
+          <span class="ctr-dot" :class="{ on: g.running > 0 }" />
+          <span class="ctr-pod-name" :title="g.dir">{{ g.project }}</span>
+          <span class="ctr-meta">{{ g.running }}/{{ g.containers.length }}</span>
+        </div>
+        <div class="cmp-dir" :title="g.dir">{{ shortDir(g.dir) }}</div>
+        <div class="cmp-btns">
+          <button v-if="g.running < g.containers.length" class="cmp-btn primary" :disabled="isBusy(g.dir)" @click="composeDo(g.dir, 'up', g.project)">
+            <span v-if="isBusy(g.dir, 'up')" class="ctr-spin" /> ▶ {{ isBusy(g.dir, 'up') ? t('cmpStarting') : t('cmpUp') }}
+          </button>
+          <button v-if="g.running > 0" class="cmp-btn" :disabled="isBusy(g.dir)" @click="composeDo(g.dir, 'stop', g.project)">
+            <span v-if="isBusy(g.dir, 'stop')" class="ctr-spin" /> ■ {{ t('cmpStop') }}
+          </button>
+          <button v-if="g.running > 0" class="cmp-btn" :disabled="isBusy(g.dir)" @click="composeDo(g.dir, 'restart', g.project)" :title="t('cmpRestart')">
+            <span v-if="isBusy(g.dir, 'restart')" class="ctr-spin" /><template v-else>↻</template>
+          </button>
+          <button class="cmp-btn" :disabled="isBusy(g.dir)" @click="composeDo(g.dir, 'rebuild', g.project)" :title="t('cmpRebuild') + ': ' + t('cmpRebuildHint')">
+            <span v-if="isBusy(g.dir, 'rebuild')" class="ctr-spin" /><template v-else>⟳</template>
+          </button>
+          <button class="cmp-btn" @click="composeLogs(g)" :title="t('cmpLogsHint')">≣</button>
+          <button v-if="g.running > 0" class="cmp-btn" @click="composeShell(g)" :title="t('cmpShellHint', { svc: mainService(g) })">&gt;_</button>
+          <button v-if="g.dir && g.dir !== store.state.rootPath" class="cmp-btn" @click="store.setRootPath(g.dir)" :title="t('cmpOpenFolder')">📂</button>
+          <button class="cmp-btn del" :disabled="isBusy(g.dir)" @click="composeDo(g.dir, 'down', g.project)" :title="t('cmpDownHint')">
+            <span v-if="isBusy(g.dir, 'down')" class="ctr-spin" /><template v-else>🗑</template>
+          </button>
+        </div>
+        <div v-if="g.ports.length && g.running" class="cmp-ports">
+          <button v-for="p in g.ports" :key="p.hostPort" class="cmp-port" :class="{ web: p.web }" @click="openPort(p)" :title="p.web ? t('cmpOpenPort') : t('cmpCopyPort')">
+            {{ p.web ? '🌐' : '🗄' }} {{ p.service }} :{{ p.hostPort }}<span v-if="copiedPort === p.hostPort"> ✓</span>
+          </button>
+        </div>
+        <div class="ctr-pod-rows">
+          <ContainerRow
+            v-for="c in g.containers" :key="c.id"
+            :container="c" :busy="busyId === c.id"
+            @toggle="toggleRunning(c.id, c.running)"
+            @restart="restart(c.id)"
+            @logs="openLogs(c.id, c.name)"
+            @shell="openShell(c.id, c.name)"
+            @export-img="exportContainer(c.id, c.name)"
+            @edit="openEditModal(c.id)"
+            @remove="remove(c.id, c.running)"
+          />
+        </div>
+      </div>
+    </div>
+
     <div v-if="loading && containers.length === 0" class="ctr-loading"><span class="ctr-spinner" /> {{ t('loading') }}</div>
 
     <div v-else-if="!runtimeError" class="ctr-list">
-      <div v-if="pods.length > 0 && standaloneContainers.length > 0" class="ctr-pods-title ctr-standalone-title">{{ t('standaloneContainers') }}</div>
-      <div v-if="standaloneContainers.length === 0 && pods.length === 0" class="ctr-empty">
+      <div v-if="(pods.length > 0 || composeGroups.length > 0) && standaloneContainers.length > 0" class="ctr-pods-title ctr-standalone-title">{{ t('standaloneContainers') }}</div>
+      <div v-if="standaloneContainers.length === 0 && pods.length === 0 && composeGroups.length === 0 && !rootCompose" class="ctr-empty">
         <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".3">
           <rect x="2" y="7" width="20" height="13" rx="2"/><path d="M6 7V4a2 2 0 012-2h8a2 2 0 012 2v3"/><path d="M2 11h20"/>
         </svg>
@@ -485,6 +607,23 @@ onMounted(refresh)
 .ctr-pod-empty { font-size: 10.5px; color: var(--fg-muted); font-style: italic; padding-left: 12px; }
 
 .ctr-list { padding: 6px 0; }
+.cmp-card { gap: 5px; }
+.ctr-meta { font-size: 10.5px; color: var(--fg-muted); white-space: nowrap; }
+.cmp-btn.ico { padding: 0 6px; }
+.cmp-new { border-style: dashed; }
+.cmp-file { font-weight: 400; color: var(--fg-muted); font-size: 10.5px; margin-left: 4px; }
+.cmp-hint, .cmp-dir { font-size: 10.5px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmp-btns { display: flex; gap: 4px; flex-wrap: wrap; }
+.cmp-btn { height: 22px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--border); background: var(--bg-dark, transparent); color: var(--fg); font-size: 11px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+.cmp-btn:hover:not(:disabled) { background: var(--bg-hover); }
+.cmp-btn:disabled { opacity: .55; cursor: default; }
+.cmp-btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg, #fff); font-weight: 600; }
+.cmp-btn.del:hover:not(:disabled) { color: #f85149; border-color: #f8514988; }
+.cmp-ports { display: flex; gap: 4px; flex-wrap: wrap; }
+.cmp-port { font-size: 10.5px; padding: 2px 7px; border-radius: 10px; border: 1px solid var(--border); background: none; color: var(--fg-muted); cursor: pointer; font-family: var(--font-mono, monospace); }
+.cmp-port.web { color: var(--accent); border-color: var(--accent); }
+.cmp-port:hover { background: var(--bg-hover); }
+.ctr-ok { margin: 0 4px; padding: 5px 8px; border-radius: 5px; background: #3fb95022; color: #3fb950; font-size: 11px; }
 .ctr-standalone-title { margin: 2px 8px 6px; }
 .ctr-empty {
   display: flex; flex-direction: column; align-items: center; gap: 10px;

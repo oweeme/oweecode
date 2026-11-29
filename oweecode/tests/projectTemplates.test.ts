@@ -161,10 +161,15 @@ describe.runIf(!!process.env.OWEE_SCAFFOLD_CONTAINER)('write container templates
   it('writes', async () => {
     const fs = await import('node:fs')
     const out = process.env.OWEE_SCAFFOLD_CONTAINER!
-    const cases: [string, string, any[]][] = [['py-fastapi', '3.13-slim', ['postgres']], ['py-basic', '3.11-slim', []], ['node-vue', '24-slim', []], ['go-api', '1.27', []], ['rust-bin', '1.99-slim', []], ['php-api', '8.4-cli', ['mysql']], ['web-static', '', []], ['py-django', '3.12-slim', []]]
+    const cases: [string, string, any[]][] = [['py-fastapi', '3.13-slim', ['postgres', 'mysql', 'redis']], ['py-basic', '3.11-slim', []], ['node-vue', '24-slim', []], ['go-api', '1.27', ['mysql', 'postgres', 'redis']], ['rust-bin', '1.99-slim', []], ['php-api', '8.4-cli', ['mysql']], ['php-basic', '8.4-cli', ['mysql', 'postgres']], ['web-static', '', []], ['py-django', '3.12-slim', []], ['py-tk', '3.13-slim', []], ['node-express', '24-slim', ['postgres', 'redis']]]
     for (const [id, tag, services] of cases) {
       const dir = `${out}/${id}`
-      const p = buildProject({ name: `c ${id}`, dir, template: id, container: { compose: 'podman compose', tag, services } })
+      const local = process.env.OWEE_SCAFFOLD_LOCAL === '1'
+      const { pickPorts } = await import('../src/composables/projectContainer')
+      const ports = pickPorts(services, (process.env.OWEE_USED_PORTS ?? '').split(',').filter(Boolean).map(Number))
+      const p = local
+        ? buildProject({ name: `c ${id}`, dir, template: id, services, ports, compose: 'podman compose', version: id.startsWith('py') ? ver('3.12.3', '/usr/bin/python3') : null })
+        : buildProject({ name: `c ${id}`, dir, template: id, container: { compose: 'podman compose', tag, services, ports } })
       for (const f of p.files) {
         const full = `${dir}/${f.path}`
         fs.mkdirSync(full.slice(0, full.lastIndexOf('/')), { recursive: true })
@@ -172,5 +177,78 @@ describe.runIf(!!process.env.OWEE_SCAFFOLD_CONTAINER)('write container templates
       }
       fs.writeFileSync(`${dir}/.setup`, p.setup.join('\n'))
     }
+  })
+})
+
+describe('databases', () => {
+  const all = ['postgres', 'mysql', 'redis'] as any[]
+  it('every template accepts every database combination, in both modes', () => {
+    for (const t of TEMPLATES) {
+      for (const services of [['postgres'], ['mysql'], ['redis'], all] as any[][]) {
+        const a = buildProject({ name: 'x', dir: '/d', template: t.id, services, compose: 'podman compose' })
+        const b = buildProject({ name: 'x', dir: '/d', template: t.id, container: { compose: 'podman compose', tag: '1', services } })
+        expect(new Set(a.files.map(f => f.path)).size, t.id).toBe(a.files.length)
+        expect(new Set(b.files.map(f => f.path)).size, t.id).toBe(b.files.length)
+      }
+    }
+  })
+  it('local + services: compose with only the databases, started first, URLs on 127.0.0.1', () => {
+    const p = buildProject({ name: 'api', dir: '/d', template: 'py-fastapi', git: true, services: ['mysql', 'redis'], compose: 'podman compose', version: ver('3.12.3', '/usr/bin/python3') })
+    const f = (path: string) => p.files.find(x => x.path === path)?.content ?? ''
+    expect(f('compose.yaml')).not.toContain('app:')
+    expect(f('compose.yaml')).toContain('image: docker.io/library/mysql:8.4')
+    expect(p.setup.slice(0, 2)).toEqual(['git init -q', 'podman compose up -d'])
+    expect(f('app/db.py')).toContain('MYSQL_URL = os.getenv("MYSQL_URL", "mysql://app:app@127.0.0.1:3307/app")')
+    expect(f('app/main.py')).toContain('@app.get("/api/db")')
+    expect(f('requirements.txt')).toContain('pymysql')
+    expect(f('.env.example')).toContain('REDIS_URL=redis://127.0.0.1:6380/0')
+    expect(p.run.map(r => r.command)).toContain('curl -s http://localhost:8000/api/db')
+    expect(p.run.map(r => r.command)).toContain('podman compose stop')
+  })
+  it('go + mysql in a container: driver module, /api/db and a dbcheck command', () => {
+    const p = buildProject({ name: 'tienda', dir: '/d', template: 'go-api', container: { compose: 'podman compose', tag: '1.27', services: ['mysql'] } })
+    const f = (path: string) => p.files.find(x => x.path === path)?.content ?? ''
+    expect(f('internal/db/db.go')).toContain('_ "github.com/go-sql-driver/mysql"')
+    expect(f('internal/handlers/items.go')).toContain('mux.HandleFunc("GET /api/db", dbCheck)')
+    expect(f('cmd/dbcheck/main.go')).toContain('"tienda/internal/db"')
+    expect(p.run.map(r => r.command)).toContain('curl -s http://localhost:8080/api/db')
+    const cli = buildProject({ name: 'c', dir: '/d', template: 'go-cli', services: ['redis'] })
+    expect(cli.run.map(r => r.command)).toContain('go run ./cmd/dbcheck')
+    expect(cli.files.find(x => x.path === 'internal/db/db.go')?.content).not.toContain('net/url')
+  })
+  it('php: Database class wired to a route', () => {
+    const p = buildProject({ name: 's', dir: '/d', template: 'php-basic', container: { compose: 'podman compose', tag: '8.4-cli', services: ['mysql', 'postgres'] } })
+    expect(p.files.find(x => x.path === 'public/index.php')?.content).toContain("'/db' =>")
+    expect(p.files.find(x => x.path === 'Containerfile')?.content).toContain('pdo_mysql pdo_pgsql')
+  })
+})
+
+describe('free ports', () => {
+  it('skips ports already taken and uses them everywhere', async () => {
+    const { pickPorts } = await import('../src/composables/projectContainer')
+    const ports = pickPorts(['mysql', 'postgres', 'redis'], [3307, 3308, 6380])
+    expect(ports).toEqual({ mysql: 3309, postgres: 5433, redis: 6381 })
+    const p = buildProject({ name: 'a', dir: '/d', template: 'py-basic', services: ['mysql'], ports })
+    expect(p.files.find(f => f.path === 'compose.yaml')?.content).toContain('"127.0.0.1:3309:3306"')
+    expect(p.files.find(f => f.path === 'app/db.py')?.content).toContain('127.0.0.1:3309/app')
+    const c = buildProject({ name: 'a', dir: '/d', template: 'go-api', container: { compose: 'podman compose', tag: '1.27', services: ['mysql'], ports } })
+    expect(c.files.find(f => f.path === 'compose.yaml')?.content).toContain('MYSQL_URL: "mysql://app:app@mysql:3306/app"')
+    expect(c.files.find(f => f.path === '.env.example')?.content).toContain('127.0.0.1:3309')
+  })
+})
+
+describe('tkinter', () => {
+  it('local: warns when that Python has no Tk', () => {
+    const p = buildProject({ name: 'Mi App', dir: '/d', template: 'py-tk', version: { ...ver('3.12.3', '/usr/bin/python3'), tk: false } })
+    expect(p.warnings).toContain('tk')
+    expect(p.run[0].command).toBe('.venv/bin/python -m app.main')
+  })
+  it('container: full image and the screen shared', () => {
+    const p = buildProject({ name: 'Mi App', dir: '/d', template: 'py-tk', container: { compose: 'podman compose', tag: '3.13-slim', services: [] } })
+    const f = (path: string) => p.files.find(x => x.path === path)?.content ?? ''
+    expect(f('Containerfile')).toContain('FROM docker.io/library/python:3.13\n')
+    expect(f('compose.yaml')).toContain('/tmp/.X11-unix:/tmp/.X11-unix:ro')
+    expect(f('compose.yaml')).toContain('DISPLAY: "${DISPLAY:-:0}"')
+    expect(p.run[0].command).toBe('podman compose run --rm app python -m app.main')
   })
 })

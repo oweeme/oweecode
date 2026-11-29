@@ -5,7 +5,7 @@
 
 export type Lang = 'python' | 'node' | 'go' | 'rust' | 'php' | 'web'
 
-export interface ToolVersion { version: string; path: string; source: string; venv: boolean; active: boolean }
+export interface ToolVersion { version: string; path: string; source: string; venv: boolean; active: boolean; tk?: boolean }
 export interface Toolchain { lang: Lang; versions: ToolVersion[]; tools: string[] }
 
 export interface TemplateDef { id: string; lang: Lang; name: string; port?: number }
@@ -21,6 +21,7 @@ export const LANGS: { id: Lang; name: string; color: string }[] = [
 
 export const TEMPLATES: TemplateDef[] = [
   { id: 'py-basic', lang: 'python', name: 'Python' },
+  { id: 'py-tk', lang: 'python', name: 'Tkinter (escritorio)' },
   { id: 'py-fastapi', lang: 'python', name: 'FastAPI', port: 8000 },
   { id: 'py-flask', lang: 'python', name: 'Flask', port: 5000 },
   { id: 'py-django', lang: 'python', name: 'Django', port: 8000 },
@@ -57,13 +58,20 @@ export interface ProjectOptions {
   mise?: boolean
   /** run inside a container (Podman/Docker) with this image tag instead of the local toolchain */
   container?: ContainerOptions | null
+  /** local mode: databases that run in containers next to the code (compose.yaml with only them) */
+  services?: Service[]
+  /** compose command for those services ("podman compose"…) */
+  compose?: string
+  /** host ports for those services (free ones, picked by the window) */
+  ports?: Ports
 }
 
 export interface NewFile { path: string; content: string; exec?: boolean }
 export interface RunCmd { label: string; command: string; port?: number }
 export interface ProjectPlan { files: NewFile[]; setup: string[]; run: RunCmd[]; open: string; warnings: string[] }
 
-import { containerize, imageOf, serviceDeps, tagVersion, type ContainerOptions } from './projectContainer'
+import { containerize, imageOf, serviceDeps, servicesOnly, SERVICES, tagVersion, type ContainerOptions, type Ports, type Service } from './projectContainer'
+import { applyDbPatch, dbPatch, localUrl } from './projectDb'
 
 // ── names ──────────────────────────────────────────────────────────────────
 /** "Mi Tienda 2" -> "mi-tienda-2": folder, npm, crate and module names. */
@@ -163,6 +171,22 @@ function python(o: ProjectOptions, t: TemplateDef, title: string): Built {
       { path: 'tests/test_saludo.py', content: 'from app.services.saludo import saludar\n\n\ndef test_saludar():\n    assert saludar("Ana") == "Hola, Ana!"\n' },
     )
     run = [{ label: 'Ejecutar', command: `${py} -m app.main` }, { label: 'Pruebas', command: `${py} -m pytest` }]
+  } else if (t.id === 'py-tk') {
+    desc = 'Aplicación de escritorio con Tkinter: `app/ui` tiene las ventanas, `app/services` la lógica (con pruebas). Tkinter viene con Python; en Ubuntu/Debian puede faltar el paquete `python3-tk`.'
+    reqs = ['pytest']
+    open = 'app/ui/ventana.py'
+    files.push(
+      { path: 'app/__init__.py', content: '' },
+      { path: 'app/main.py', content: `"""Punto de entrada de ${title}."""\n\nfrom app.ui.ventana import Ventana\n\n\ndef main() -> None:\n    Ventana().mainloop()\n\n\nif __name__ == "__main__":\n    main()\n` },
+      { path: 'app/ui/__init__.py', content: '' },
+      { path: 'app/ui/ventana.py', content: `import tkinter as tk\nfrom tkinter import ttk\n\nfrom app.services.saludo import saludar\n\n\nclass Ventana(tk.Tk):\n    """Ventana principal: escribe un nombre y pulsa Saludar."""\n\n    def __init__(self) -> None:\n        super().__init__()\n        self.title(${JSON.stringify(title)})\n        self.geometry("380x180")\n        marco = ttk.Frame(self, padding=16)\n        marco.pack(fill="both", expand=True)\n        ttk.Label(marco, text="Tu nombre:").pack(anchor="w")\n        self.nombre = tk.StringVar(value="mundo")\n        entrada = ttk.Entry(marco, textvariable=self.nombre)\n        entrada.pack(fill="x", pady=6)\n        entrada.bind("<Return>", lambda _e: self.saludar())\n        ttk.Button(marco, text="Saludar", command=self.saludar).pack(anchor="e")\n        self.resultado = ttk.Label(marco, text="", font=("TkDefaultFont", 12, "bold"))\n        self.resultado.pack(anchor="w", pady=(10, 0))\n\n    def saludar(self) -> None:\n        self.resultado.config(text=saludar(self.nombre.get().strip() or "mundo"))\n` },
+      { path: 'app/services/__init__.py', content: '' },
+      { path: 'app/services/saludo.py', content: 'def saludar(nombre: str) -> str:\n    return f"Hola, {nombre}!"\n' },
+      { path: 'tests/__init__.py', content: '' },
+      { path: 'tests/test_saludo.py', content: 'from app.services.saludo import saludar\n\n\ndef test_saludar():\n    assert saludar("Ana") == "Hola, Ana!"\n' },
+    )
+    if (v && v.tk === false) warnings.push('tk')
+    run = [{ label: 'Abrir la ventana', command: `${py} -m app.main` }, { label: 'Pruebas', command: `${py} -m pytest` }]
   } else if (t.id === 'py-fastapi') {
     desc = 'API con FastAPI: rutas en `app/routers`, modelos Pydantic en `app/schemas` y pruebas con TestClient.'
     reqs = ['fastapi', 'uvicorn[standard]', 'pytest', 'httpx']
@@ -431,6 +455,26 @@ function web(o: ProjectOptions, t: TemplateDef, title: string): Built {
 }
 
 /** Everything needed to create the project: files (README, .gitignore… included), setup steps and run commands. */
+/** Databases of the project: client libraries, the db module of the template and how to check it. */
+function addServices(files: NewFile[], t: TemplateDef, services: Service[], mod: string, ports?: Ports): RunCmd[] {
+  const deps = serviceDeps(t.lang, services)
+  const req = files.find(f => f.path === 'requirements.txt')
+  if (req && deps.length) req.content += deps.join('\n') + '\n'
+  const pkg = files.find(f => f.path === 'package.json')
+  if (pkg && deps.length) {
+    const j = JSON.parse(pkg.content)
+    const ver: Record<string, string> = { pg: '^8.13.0', mysql2: '^3.11.0', redis: '^4.7.0' }
+    j.dependencies = { ...(j.dependencies ?? {}), ...Object.fromEntries(deps.map(d => [d, ver[d] ?? 'latest'])) }
+    pkg.content = JSON.stringify(j, null, 2) + '\n'
+  }
+  const p = dbPatch(t.lang, t.id, services, mod, ports)
+  if (!p) return []
+  applyDbPatch(files, p)
+  if (!p.check) return []
+  const cmd = p.check.command.startsWith('GET ') ? `curl -s http://localhost:${t.port}${p.check.command.slice(4)}` : p.check.command
+  return [{ label: p.check.label, command: cmd }]
+}
+
 export function buildProject(o: ProjectOptions, toolchain?: Toolchain | null): ProjectPlan {
   const t = TEMPLATES.find(x => x.id === o.template)
   if (!t) throw new Error(`Plantilla desconocida: ${o.template}`)
@@ -445,21 +489,39 @@ export function buildProject(o: ProjectOptions, toolchain?: Toolchain | null): P
             : web(o, t, title)
   const files = b.files
   const v = o.version
+  // databases in containers next to the local code
+  const services = t.lang === 'web' ? [] : (o.services ?? [])
+  const compose = o.compose || 'podman compose'
+  let dbRun: RunCmd[] = []
+  let svc: ReturnType<typeof servicesOnly> | null = null
+  if (services.length) {
+    const py = t.lang === 'python' ? '.venv/bin/python ' : ''
+    dbRun = addServices(files, t, services, (o.module || slug(o.name)).trim(), o.ports).map(r => ({ ...r, command: r.command.startsWith('python ') ? py + r.command.slice(7) : r.command }))
+    svc = servicesOnly(services, compose, o.ports)
+    files.push(...svc.files)
+    const env = `# Bases de datos (compose.yaml), desde tu computadora\n${services.map(s => `${SERVICES[s].envKey}=${localUrl(s, o.ports)}`).join('\n')}\n`
+    const ex = files.find(f => f.path === '.env.example')
+    if (ex) ex.content += '\n' + env
+    else files.push({ path: '.env.example', content: env })
+  }
   // pin the version for the version manager the user has
   if (o.mise && v && v.source === 'mise' && ['python', 'node', 'go'].includes(t.lang)) {
     files.push({ path: 'mise.toml', content: `[tools]\n${t.lang === 'go' ? 'go' : t.lang} = "${t.lang === 'node' ? major(v.version) : majorMinor(v.version)}"\n` })
   }
   // a non-default node/go/php: put its folder first in PATH for the setup and the run commands
   const pathPrefix = v && !v.active && ['node', 'go'].includes(t.lang) ? `PATH=${q(binDir(v.path))}:"$PATH" ` : ''
-  const run = b.run.map(r => ({ ...r, command: r.command.startsWith('.venv/') || r.command.startsWith("'") ? r.command : pathPrefix + r.command }))
+  const run = [...b.run, ...dbRun].map(r => ({ ...r, command: r.command.startsWith('.venv/') || r.command.startsWith("'") || r.command.startsWith('curl ') ? r.command : pathPrefix + r.command }))
+  if (svc) run.push(...svc.run)
   const setup: string[] = []
   if (o.git) setup.push('git init -q')
+  // the databases start first: they initialize while the dependencies install
+  if (svc && o.install !== false) setup.push(...svc.setup)
   if (files.some(f => f.path === 'mise.toml') && tools.includes('mise')) setup.push('mise trust -q')
   if (pathPrefix && b.setup.length) setup.push(`export PATH=${q(binDir(v!.path))}:"$PATH"`)
   setup.push(...b.setup)
   if (t.lang === 'python' && b.setup.length) setup.push('. .venv/bin/activate')
   files.push({ path: '.gitignore', content: GITIGNORE[t.lang] })
-  files.push({ path: '.oweecode.json', content: JSON.stringify({ template: t.id, language: t.lang, version: v?.version ?? null, run }, null, 2) + '\n' })
+  files.push({ path: '.oweecode.json', content: JSON.stringify({ template: t.id, language: t.lang, version: v?.version ?? null, ...(services.length ? { services, compose } : {}), run }, null, 2) + '\n' })
   const lang = LANGS.find(l => l.id === t.lang)!.name + (v ? ` ${v.version}` : '')
   // the README shows the tree with itself in it
   const withReadme = [...files, { path: 'README.md', content: '' }]
@@ -480,25 +542,17 @@ function buildContainerProject(o: ProjectOptions, t: TemplateDef, title: string)
             : web(o, t, title)
   // drop what only makes sense with a local toolchain
   const files = b.files.filter(f => !['.vscode/settings.json', '.python-version', '.nvmrc'].includes(f.path))
-  const extra = serviceDeps(t.lang, c.services)
-  if (extra.length) {
-    const req = files.find(f => f.path === 'requirements.txt')
-    if (req) req.content += extra.join('\n') + '\n'
-    const pkg = files.find(f => f.path === 'package.json')
-    if (pkg) {
-      const j = JSON.parse(pkg.content)
-      j.dependencies = { ...(j.dependencies ?? {}), ...Object.fromEntries(extra.map(d => [d, 'latest'])) }
-      pkg.content = JSON.stringify(j, null, 2) + '\n'
-    }
-  }
+  const dbRun = t.lang === 'web' ? [] : addServices(files, t, c.services, (o.module || slug(o.name)).trim(), c.ports)
   const k = containerize({ name: title, slug: slug(o.name), template: t.id, lang: t.lang, git: o.git, install: o.install }, c)
   for (const f of k.files) {
     const same = files.find(x => x.path === f.path)
     if (same) same.content += '\n' + f.content   // e.g. .env.example of the template + the services'
     else files.push(f)
   }
+  // the database check runs inside the container too (curl stays on this computer: the port is published)
+  for (const r of dbRun) k.run.splice(Math.max(1, k.run.length - 2), 0, r.command.startsWith('curl ') ? r : { ...r, command: `${c.compose} run --rm app ${r.command}` })
   files.push({ path: '.gitignore', content: GITIGNORE[t.lang] })
-  const image = imageOf(t.lang, c.tag)
+  const image = imageOf(t.lang, t.id === 'py-tk' ? c.tag.replace(/-slim$/, '') : c.tag)
   files.push({ path: '.oweecode.json', content: JSON.stringify({ template: t.id, language: t.lang, runtime: 'container', compose: c.compose, image, services: c.services, run: k.run }, null, 2) + '\n' })
   const desc = `${b.desc}\n\nCorre dentro de un contenedor (\`${image}\`): no hace falta instalar ${LANGS.find(l => l.id === t.lang)!.name} en tu computadora, solo Podman (o Docker) con compose. El código está en esta carpeta y se monta en el contenedor, así que lo editas como siempre. Para otra versión cambia la imagen en \`Containerfile\` y ejecuta \`${c.compose} build\`.${c.services.length && t.lang !== 'web' ? `\n\nServicios: ${c.services.join(', ')} (las direcciones están en \`.env.example\`).` : ''}`
   const withReadme = [...files, { path: 'README.md', content: '' }]

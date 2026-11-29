@@ -28,6 +28,19 @@
   - Rust: `cargo run`, `cargo run --bin` o `cargo test`, desde la carpeta que tiene el `Cargo.toml`.
   - PHP: un sitio con `public/index.php` arranca su servidor.
 - La terminal nueva entra sola en el `.venv` del proyecto, sin escribir nada en pantalla. La vista previa usa el `.venv` (uvicorn, flask, manage.py) y los comandos del `.oweecode.json` de los proyectos creados.
+- **Panel de Contenedores: proyectos compose.** Cada proyecto de `podman compose` / `docker compose` aparece en una tarjeta propia (como en Podman Desktop) con:
+  - su carpeta y cuántos servicios están corriendo;
+  - botones para todo el grupo: **▶ Levantar**, **■ Detener**, **↻** reiniciar, **⟳** reconstruir, **≣** logs en la terminal, **>_** terminal dentro de la app, **📂** abrir la carpeta y **🗑** quitar (`compose down`, los volúmenes se conservan);
+  - sus puertos: 🌐 abre la web en el navegador de OweeCode y 🗄 copia `127.0.0.1:puerto` de la base de datos.
+
+  Si la carpeta abierta tiene `compose.yaml` y no hay nada levantado, aparece un botón para levantarla. «Este proyecto» incluye ahora los contenedores compose de la carpeta.
+- **Bases de datos en los dos modos de Crear proyecto.** También en «En esta computadora»: el código corre en local y solo PostgreSQL, MySQL o Redis van en contenedor. Cada plantilla con backend trae un módulo de conexión listo (`app/db.py`, `src/db.js`, `internal/db`, `src/Database.php`) y una forma de probarlo:
+  - una ruta `/api/db` en FastAPI, Flask, Express, Go API y PHP;
+  - un comando en el resto: `python -m app.db`, `node src/db.js` o `go run ./cmd/dbcheck`.
+
+  Los puertos se eligen solos, saltando los que ya usa otro servicio o contenedor.
+- **Plantilla Tkinter (escritorio).** Avisa si ese Python no tiene Tk (`python3-tk`) y ofrece instalarlo. En contenedor usa la imagen completa de Python y comparte tu pantalla (X11/XWayland).
+- OweeCode repara solo el socket de Podman cuando desaparece (por ejemplo tras reiniciar), que antes hacía fallar `podman compose` con «failed to connect to the docker API».
 - **Flujos → Funciones y llamadas:** qué función llama a cuál en todo el proyecto (PHP, JavaScript/TypeScript, Vue, React, Svelte, HTML, Go, Python y Rust, leídos con tree-sitter), con el puente del frontend al backend: `fetch`/`axios`/`http.post`/`$.ajax`/`<form action>`/wrappers propios → ruta (`Router::post`, Laravel, Express, gin/chi/echo/net-http, Flask, FastAPI, Django, axum, actix, Next.js) → controlador, e `invoke('cmd')` → `#[tauri::command]`. Buscador de funciones, rutas y archivos; cadena de llamadas de 1 a 4 niveles; panel con el código y sus llamadas; **✨ Explicar cómo funciona** con la IA configurada. Un proyecto de 2600 archivos se analiza en unos 4 segundos.
 - **Diseño:**
   - una pestaña por archivo que conserva su estado al cambiar de pestaña;

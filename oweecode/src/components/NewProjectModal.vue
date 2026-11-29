@@ -8,7 +8,8 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { useEditorStore } from '../composables/useEditorStore'
 import { useI18n } from '../composables/useI18n'
 import { newProject as np } from '../composables/newProject'
-import { containerHints, IMAGES, imageOf, SERVICES, type ContainerTools, type Service } from '../composables/projectContainer'
+import { containerHints, IMAGES, imageOf, pickPorts, SERVICES, type ContainerTools, type Service } from '../composables/projectContainer'
+import { parsePorts } from '../composables/composeGroups'
 import { buildProject, fileTree, installHints, LANGS, setupCommand, slug, TEMPLATES, type Lang, type Toolchain, type ToolVersion } from '../composables/projectTemplates'
 
 const { t } = useI18n()
@@ -36,7 +37,7 @@ async function defaultParent() {
   np.parent = home
 }
 
-onMounted(() => { defaultParent(); detect(); if (np.runtime === 'container') detectContainers() })
+onMounted(() => { defaultParent(); detect(); if (np.runtime === 'container' || np.services.length) detectContainers(); if (np.services.length) loadUsedPorts() })
 
 // ── container mode ──
 const containerBusy = ref(false)
@@ -66,7 +67,20 @@ const cHints = computed(() => (np.containerTools ? containerHints(np.containerTo
 const containerReady = computed(() => !!np.containerTools?.compose)
 function toggleService(s: Service) {
   np.services = np.services.includes(s) ? np.services.filter(x => x !== s) : [...np.services, s]
+  if (np.services.length) { if (!np.containerTools) detectContainers(); loadUsedPorts() }
 }
+// host ports for the databases: the usual ones unless something on this computer already uses them
+const usedPorts = ref<number[] | null>(null)
+async function loadUsedPorts() {
+  if (usedPorts.value) return
+  const listening = await invoke<{ port: number }[]>('list_listening_ports').catch(() => [])
+  const ctrs = await invoke<{ ports: string }[]>('container_list', { all: true }).catch(() => [])
+  usedPorts.value = [...listening.map(p => p.port), ...ctrs.flatMap(c => parsePorts(c.ports).map(p => p.hostPort))]
+}
+const ports = computed(() => pickPorts(np.services, usedPorts.value ?? []))
+// templates without a backend to put the connection code in
+const noDbCode = computed(() => /^(node-(vue|quasar|react)|rust-)/.test(np.template))
+const tkMissing = computed(() => !inContainer.value && np.template === 'py-tk' && !!plan.value?.warnings.includes('tk'))
 
 const chain = computed(() => np.toolchains?.find(c => c.lang === np.lang) ?? null)
 const versions = computed<ToolVersion[]>(() => chain.value?.versions ?? [])
@@ -92,7 +106,8 @@ const plan = computed(() => {
     return buildProject({
       name: np.name || 'proyecto', dir: dir.value, template: np.template, version: needsVersion.value ? version.value : null,
       git: np.git, install: np.install, pm: np.pm, uv: useUv.value, module: np.module, mise: np.mise && tools.value.includes('mise'),
-      container: inContainer.value ? { compose: np.containerTools?.compose || 'podman compose', tag: tag.value, services: np.services } : null,
+      container: inContainer.value ? { compose: np.containerTools?.compose || 'podman compose', tag: tag.value, services: np.services, ports: ports.value } : null,
+      services: np.lang === 'web' ? [] : np.services, compose: np.containerTools?.compose || 'podman compose', ports: ports.value,
     }, chain.value)
   } catch (e) { return null }
 })
@@ -127,6 +142,8 @@ async function create() {
     store.setRootPath(dir.value)
     await store.openFile(`${dir.value}/README.md`)
     if (p.open !== 'README.md') await store.openFile(`${dir.value}/${p.open}`)
+    // compose through Podman needs its API socket (it can vanish after a reboot)
+    if (p.setup.some(c => c.includes('podman compose'))) await invoke('podman_socket_ensure').catch(() => '')
     if (p.setup.length) window.dispatchEvent(new CustomEvent('owee-run', { detail: setupCommand(dir.value, p.setup) }))
     np.name = ''
     np.open = false
@@ -206,10 +223,6 @@ async function create() {
                   <input class="np-input tagin" :placeholder="t('npOtherTag')" spellcheck="false" @change="np.tag[np.lang] = ($event.target as HTMLInputElement).value.trim()" />
                 </div>
                 <div class="np-note mono">{{ imageOf(np.lang, tag) }}</div>
-                <div class="np-label">{{ t('npServices') }}</div>
-                <div class="np-svcs">
-                  <label v-for="(sv, key) in SERVICES" :key="key"><input type="checkbox" :checked="np.services.includes(key)" @change="toggleService(key)" /> {{ sv.name }} <small>127.0.0.1:{{ sv.port.split(':')[0] }}</small></label>
-                </div>
               </template>
               <div v-else class="np-note mono">{{ imageOf('web', '') }}</div>
             </template>
@@ -242,6 +255,26 @@ async function create() {
               </div>
             </template>
 
+            <div v-if="tkMissing" class="np-warn">
+              {{ t('npTkMissing') }}
+              <div class="np-cmd"><code>sudo apt install python3-tk</code><button class="np-btn sm" @click="runInTerminal('sudo apt install python3-tk')">{{ t('npInstall') }}</button></div>
+              <div v-if="tools.includes('uv')" class="np-cmd"><code>uv python install {{ version?.version.split('.').slice(0, 2).join('.') }}</code><button class="np-btn sm" @click="runInTerminal(`uv python install ${version?.version.split('.').slice(0, 2).join('.')}`)">{{ t('npInstall') }}</button></div>
+              <div class="np-note">{{ t('npTkOr') }}</div>
+            </div>
+
+            <!-- databases: in containers in both modes -->
+            <template v-if="np.lang !== 'web'">
+              <div class="np-label">{{ inContainer ? t('npServices') : t('npServicesLocal') }}</div>
+              <div class="np-svcs">
+                <label v-for="(sv, key) in SERVICES" :key="key"><input type="checkbox" :checked="np.services.includes(key)" @change="toggleService(key)" /> {{ sv.name }} <small>127.0.0.1:{{ ports[key] ?? sv.port.split(':')[0] }}</small></label>
+              </div>
+              <div v-if="np.services.length && !inContainer && cHints.length" class="np-warn">
+                {{ np.containerTools?.engine ? t('npNoCompose') : t('npNoEngine') }}
+                <div v-for="h in cHints" :key="h" class="np-cmd"><code>{{ h }}</code><button class="np-btn sm" @click="runInTerminal(h)">{{ t('npInstall') }}</button></div>
+              </div>
+              <div v-if="np.services.length" class="np-note">{{ noDbCode ? t('npNoDbCode') : t('npDbCode') }}</div>
+            </template>
+
             <div class="np-opts">
               <label v-if="!inContainer && np.lang === 'python' && tools.includes('uv')"><input v-model="np.uv" type="checkbox" /> {{ t('npUv') }}</label>
               <label v-if="!inContainer && np.lang === 'node' && pms.length > 1" class="np-inline">{{ t('npPm') }}
@@ -272,7 +305,7 @@ async function create() {
         <div class="np-foot">
           <span class="np-err">{{ error }}</span>
           <button class="np-btn" @click="np.open = false">{{ t('npCancel') }}</button>
-          <button class="np-btn primary" :disabled="creating || !np.name.trim() || !np.parent || (inContainer && !containerReady)" @click="create">{{ creating ? t('npCreating') : t('npCreate') }}</button>
+          <button class="np-btn primary" :disabled="creating || !np.name.trim() || !np.parent || ((inContainer || (np.services.length > 0 && np.lang !== 'web')) && !containerReady)" @click="create">{{ creating ? t('npCreating') : t('npCreate') }}</button>
         </div>
       </div>
     </div>

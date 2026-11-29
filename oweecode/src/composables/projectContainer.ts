@@ -6,9 +6,12 @@ import type { Lang, NewFile, RunCmd } from './projectTemplates'
 
 export type Service = 'postgres' | 'mysql' | 'redis'
 export interface ContainerTools { engine: string; version: string; compose: string; images: string[] }
+export type Ports = Partial<Record<Service, number>>
 export interface ContainerOptions {
   /** "podman compose", "docker compose", "podman-compose"… */
   compose: string
+  /** host ports for the databases (default: SERVICES[s].port), picked free by the window */
+  ports?: Ports
   /** image tag: "3.13-slim", "24-slim", "1.27", "1.99-slim", "8.4-cli" */
   tag: string
   services: Service[]
@@ -48,7 +51,7 @@ export const SERVICES: Record<Service, { name: string; image: string; port: stri
 interface Inner { serve?: string; run?: string; test?: string; build?: string; port?: number; setup: string[] }
 function inner(template: string, name: string): Inner {
   switch (template) {
-    case 'py-basic': return { run: 'python -m app.main', test: 'python -m pytest', setup: [] }
+    case 'py-basic': case 'py-tk': return { run: 'python -m app.main', test: 'python -m pytest', setup: [] }
     case 'py-fastapi': return { serve: 'uvicorn app.main:app --reload --host 0.0.0.0 --port 8000', port: 8000, test: 'python -m pytest', setup: [] }
     case 'py-flask': return { serve: 'flask --app app run --debug --host 0.0.0.0 --port 5000', port: 5000, test: 'python -m pytest', setup: [] }
     case 'py-django': return { serve: 'python manage.py runserver 0.0.0.0:8000', port: 8000, test: 'python manage.py migrate', setup: ['django-admin startproject config .'] }
@@ -84,6 +87,56 @@ function containerfile(lang: Lang, tag: string, services: Service[], cmd: string
   }
 }
 
+/** Host port of a service (published on 127.0.0.1) and its port inside the container. */
+export const hostPort = (s: Service, ports?: Ports) => ports?.[s] ?? Number(SERVICES[s].port.split(':')[0])
+const innerPort = (s: Service) => SERVICES[s].port.split(':')[1]
+/** The URL of a service from this computer. */
+export const hostUrl = (s: Service, ports?: Ports) => SERVICES[s].url.replace(`${s}:${innerPort(s)}`, `127.0.0.1:${hostPort(s, ports)}`)
+
+/** Free host ports for the services: their usual one, or the next ones not taken by `used`. */
+export function pickPorts(services: Service[], used: Iterable<number>): Ports {
+  const taken = new Set(used)
+  const out: Ports = {}
+  for (const s of services) {
+    let p = hostPort(s)
+    while (taken.has(p)) p++
+    taken.add(p)
+    out[s] = p
+  }
+  return out
+}
+
+const svc = (name: string, lines: string[]) => `  ${name}:\n${lines.map(l => `    ${l}`).join('\n')}\n`
+
+/** The database services of compose.yaml (with healthchecks) and their named volumes. */
+function servicesYaml(services: Service[], ports?: Ports): { yaml: string; named: string[] } {
+  let yaml = ''
+  const named: string[] = []
+  for (const s of services) {
+    const d = SERVICES[s]
+    yaml += svc(s, [
+      `image: ${d.image}`,
+      'ports:', `  - "127.0.0.1:${hostPort(s, ports)}:${innerPort(s)}"`,
+      ...(Object.keys(d.env).length ? ['environment:', ...Object.entries(d.env).map(([k, v]) => `  ${k}: ${JSON.stringify(v)}`)] : []),
+      'volumes:', `  - ${d.volume}`,
+      'healthcheck:', `  test: ${JSON.stringify(['CMD-SHELL', d.health])}`, '  interval: 3s', '  timeout: 5s', '  retries: 40',
+    ])
+    named.push(d.volume.split(':')[0])
+  }
+  return { yaml, named }
+}
+
+/** "Local + services": the code runs on this computer, only the databases run in containers. */
+export function servicesOnly(services: Service[], compose: string, ports?: Ports) {
+  const sv = servicesYaml(services, ports)
+  const files: NewFile[] = [{ path: 'compose.yaml', content: `# Bases de datos del proyecto (el código corre en tu computadora)\nservices:\n${sv.yaml}volumes:\n${sv.named.map(n => `  ${n}:`).join('\n')}\n` }]
+  const run: RunCmd[] = [
+    { label: 'Levantar las bases de datos', command: `${compose} up -d` },
+    { label: 'Detener las bases de datos', command: `${compose} stop` },
+  ]
+  return { files, setup: [`${compose} up -d`], run }
+}
+
 /** Files, setup and run commands of the container mode, for a project already built by the language template. */
 export function containerize(o: { name: string; slug: string; template: string; lang: Lang; git?: boolean; install?: boolean }, c: ContainerOptions) {
   const lang = o.lang
@@ -96,8 +149,16 @@ export function containerize(o: { name: string; slug: string; template: string; 
   if (lang === 'rust') { vols.push('cargo:/usr/local/cargo/registry', 'target:/app/target'); named.push('cargo', 'target') }
   const env: Record<string, string> = {}
   for (const s of services) env[SERVICES[s].envKey] = SERVICES[s].url
+  // a desktop window (Tkinter): the container draws on this computer's screen (X11 / XWayland)
+  const gui = o.template === 'py-tk'
+  if (gui) {
+    vols.push('/tmp/.X11-unix:/tmp/.X11-unix:ro', '${XAUTHORITY:-/dev/null}:/tmp/.Xauthority:ro')
+    env.DISPLAY = '${DISPLAY:-:0}'
+    env.XAUTHORITY = '/tmp/.Xauthority'
+  }
+  // slim images have no Tk: Tkinter needs the full one
+  const tag = gui ? c.tag.replace(/-slim$/, '') : c.tag
 
-  const svc = (name: string, lines: string[]) => `  ${name}:\n${lines.map(l => `    ${l}`).join('\n')}\n`
   let yaml = 'services:\n'
   const app: string[] = []
   if (lang === 'web') app.push(`image: ${imageOf('web', '')}`)
@@ -110,20 +171,12 @@ export function containerize(o: { name: string; slug: string; template: string; 
   // the app starts once each database answers (healthcheck), not just when its container starts
   if (services.length) app.push('depends_on:', ...services.flatMap(s => [`  ${s}:`, '    condition: service_healthy']))
   yaml += svc('app', app)
-  for (const s of services) {
-    const d = SERVICES[s]
-    yaml += svc(s, [
-      `image: ${d.image}`,
-      'ports:', `  - "127.0.0.1:${d.port}"`,
-      ...(Object.keys(d.env).length ? ['environment:', ...Object.entries(d.env).map(([k, v]) => `  ${k}: ${JSON.stringify(v)}`)] : []),
-      'volumes:', `  - ${d.volume}`,
-      'healthcheck:', `  test: ${JSON.stringify(['CMD-SHELL', d.health])}`, '  interval: 3s', '  timeout: 5s', '  retries: 40',
-    ])
-    named.push(d.volume.split(':')[0])
-  }
+  const sv = servicesYaml(services, c.ports)
+  yaml += sv.yaml
+  named.push(...sv.named)
   if (named.length) yaml += `volumes:\n${named.map(n => `  ${n}:`).join('\n')}\n`
   files.push({ path: 'compose.yaml', content: yaml })
-  if (lang !== 'web') files.push({ path: 'Containerfile', content: containerfile(lang, c.tag, services, i.serve || i.run || '') })
+  if (lang !== 'web') files.push({ path: 'Containerfile', content: containerfile(lang, tag, services, i.serve || i.run || '') })
   files.push({ path: '.dockerignore', content: '.git\n.venv\nnode_modules\ntarget\ndist\n__pycache__\n.env\n' })
   files.push({
     path: '.devcontainer/devcontainer.json',
@@ -131,7 +184,7 @@ export function containerize(o: { name: string; slug: string; template: string; 
   })
   if (services.length) {
     // the same URL from this computer: published port on 127.0.0.1
-    const host = (s: Service) => { const [out, inn] = SERVICES[s].port.split(':'); return SERVICES[s].url.replace(`${s}:${inn}`, `127.0.0.1:${out}`) }
+    const host = (s: Service) => hostUrl(s, c.ports)
     files.push({
       path: '.env.example',
       content: `# Dentro del contenedor (compose.yaml ya las define)\n${services.map(s => `${SERVICES[s].envKey}=${SERVICES[s].url}`).join('\n')}\n\n# Desde tu máquina (panel de Base de datos de OweeCode, otros clientes)\n${services.map(s => `# ${SERVICES[s].envKey}=${host(s)}`).join('\n')}\n`,
