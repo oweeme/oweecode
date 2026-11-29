@@ -360,6 +360,125 @@ pub fn short_toolchain(name: &str) -> String {
     name.to_string()
 }
 
+// ───────────────────────── containers (Podman / Docker) ─────────────────────────
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct ContainerTools {
+    /// "podman", "docker" or "" when neither is installed
+    pub engine: String,
+    pub version: String,
+    /// how to run compose: "podman compose", "podman-compose", "docker compose", "docker-compose" or ""
+    pub compose: String,
+    /// images already downloaded ("docker.io/library/python:3.13-slim"…)
+    pub images: Vec<String>,
+}
+
+/// Which container engine and compose this machine has, for the "Container" mode of Create project.
+#[tauri::command]
+pub async fn container_tools() -> ContainerTools {
+    let path = login_path().await;
+    let mut t = ContainerTools::default();
+    for engine in ["podman", "docker"] {
+        let Some(bin) = in_path(&path, engine) else {
+            continue;
+        };
+        let Some((true, text)) = run_out(&bin, &["--version"], &path).await else {
+            continue;
+        };
+        t.engine = engine.into();
+        t.version = parse_version(&text).unwrap_or_default();
+        // `podman compose` / `docker compose` need a provider; try them for real
+        let compose_ok = run_out(&bin, &["compose", "version"], &path)
+            .await
+            .map(|r| r.0)
+            .unwrap_or(false);
+        if compose_ok {
+            t.compose = format!("{engine} compose");
+        } else {
+            let alt = if engine == "podman" {
+                "podman-compose"
+            } else {
+                "docker-compose"
+            };
+            if let Some(b) = in_path(&path, alt) {
+                if run_out(&b, &["version"], &path)
+                    .await
+                    .map(|r| r.0)
+                    .unwrap_or(false)
+                {
+                    t.compose = alt.into();
+                }
+            }
+        }
+        if let Some((true, list)) = run_out(
+            &bin,
+            &["images", "--format", "{{.Repository}}:{{.Tag}}"],
+            &path,
+        )
+        .await
+        {
+            t.images = list
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty() && !l.contains("<none>"))
+                .collect();
+        }
+        break;
+    }
+    t
+}
+
+/// Version tags of an official image on Docker Hub that match `pattern` (e.g. `^\d+\.\d+-slim$`), newest first.
+/// Empty when offline: the window then offers its own list.
+#[tauri::command]
+pub async fn container_image_tags(repo: String, pattern: String) -> Vec<String> {
+    let Ok(re) = regex::Regex::new(&pattern) else {
+        return Vec::new();
+    };
+    if !repo
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Vec::new();
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let mut tags: Vec<String> = Vec::new();
+    let mut url = format!("https://hub.docker.com/v2/repositories/library/{repo}/tags?page_size=100&ordering=last_updated");
+    for _ in 0..3 {
+        let Ok(resp) = client.get(&url).send().await else {
+            break;
+        };
+        let Ok(v) = resp.json::<serde_json::Value>().await else {
+            break;
+        };
+        for r in v
+            .get("results")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+        {
+            if let Some(n) = r.get("name").and_then(|x| x.as_str()) {
+                if re.is_match(n) && !tags.iter().any(|t| t == n) {
+                    tags.push(n.to_string());
+                }
+            }
+        }
+        match v.get("next").and_then(|x| x.as_str()) {
+            Some(n) if tags.len() < 12 => url = n.to_string(),
+            _ => break,
+        }
+    }
+    tags.sort_by_key(|t| std::cmp::Reverse(version_key(parse_version(t).as_deref().unwrap_or(t))));
+    tags.truncate(10);
+    tags
+}
+
 // ───────────────────────── writing the project ─────────────────────────
 
 #[derive(Deserialize, Debug)]
@@ -485,6 +604,21 @@ mod tests {
         assert!(!base.join("b").exists());
         assert!(write_project(Path::new("rel/dir"), &[]).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn adhoc_containers() {
+        println!("{:?}", container_tools().await);
+        for (r, p) in [
+            ("python", r"^\d+\.\d+-slim$"),
+            ("node", r"^\d+-slim$"),
+            ("golang", r"^\d+\.\d+$"),
+            ("rust", r"^\d+\.\d+-slim$"),
+            ("php", r"^\d+\.\d+-cli$"),
+        ] {
+            println!("{r}: {:?}", container_image_tags(r.into(), p.into()).await);
+        }
     }
 
     #[tokio::test]

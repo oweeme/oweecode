@@ -15,6 +15,8 @@ export interface RunCtx {
   content: string
   /** does this absolute path exist? */
   has: (path: string) => Promise<boolean>
+  /** the project runs in a container (.oweecode.json runtime "container"): its compose command */
+  compose?: string
 }
 
 const SIMPLE: Record<string, string> = {
@@ -42,18 +44,37 @@ function upFrom(file: string, root: string): string[] {
   return out
 }
 
+/** A step: run `cmd` in folder `cwd` (`serve`: the project's server, started with compose up in a container). */
+interface Step { cwd: string; cmd: string; serve?: boolean }
+
 export async function runCommandFor(c: RunCtx): Promise<string | null> {
+  const inRoot = !!c.root && c.file.startsWith(c.root + '/')
+  const container = !!(c.compose && inRoot)
+  const step = await plan(c, container)
+  if (!step) return null
+  if (!container) return `cd ${q(step.cwd)} && ${step.cmd}`
+  // inside the container the project folder is /app
+  if (step.serve) return `cd ${q(c.root)} && ${c.compose} up`
+  const rel = step.cwd === c.root ? '' : step.cwd.slice(c.root.length + 1)
+  return `cd ${q(c.root)} && ${c.compose} run --rm ${rel ? `-w ${q('/app/' + rel)} ` : ''}app ${step.cmd}`
+}
+
+async function plan(c: RunCtx, inContainer: boolean): Promise<Step | null> {
   const { file, root, lang, content, has } = c
   const inRoot = !!root && file.startsWith(root + '/')
   const home = inRoot ? root : dirOf(file)
   const name = baseOf(file)
+  // a file as the command sees it: its path here, or /app/… inside the container
+  const arg = (p: string) => q(inContainer ? `/app/${p.slice(root.length + 1)}` : p)
 
   if (lang === 'python') {
-    let py = 'python3'
-    for (const env of ['.venv', 'venv', 'env']) {
-      if (await has(`${home}/${env}/bin/python`)) { py = q(`${home}/${env}/bin/python`); break }
+    let py = inContainer ? 'python' : 'python3'
+    if (!inContainer) {
+      for (const env of ['.venv', 'venv', 'env']) {
+        if (await has(`${home}/${env}/bin/python`)) { py = q(`${home}/${env}/bin/python`); break }
+      }
     }
-    if (/^test_.*\.py$|_test\.py$/.test(name)) return `cd ${q(home)} && ${py} -m pytest ${q(file)}`
+    if (/^test_.*\.py$|_test\.py$/.test(name)) return { cwd: home, cmd: `${py} -m pytest ${arg(file)}` }
     // inside a package: run it as a module from the folder above the top package
     const parts = [name.replace(/\.py$/, '')]
     let d = dirOf(file)
@@ -63,38 +84,38 @@ export async function runCommandFor(c: RunCtx): Promise<string | null> {
       if (up === d) break
       d = up
     }
-    if (parts.length > 1 && parts[parts.length - 1] !== '__init__') return `cd ${q(d)} && ${py} -m ${parts.join('.')}`
-    return `cd ${q(home)} && ${py} ${q(file)}`
+    if (parts.length > 1 && parts[parts.length - 1] !== '__init__') return { cwd: d, cmd: `${py} -m ${parts.join('.')}` }
+    return { cwd: home, cmd: `${py} ${arg(file)}` }
   }
 
   if (lang === 'go') {
     const dir = dirOf(file)
-    if (name.endsWith('_test.go')) return `cd ${q(dir)} && go test -v .`
-    if (/^\s*package\s+main\b/m.test(content)) return `cd ${q(dir)} && go run .`
-    return `cd ${q(dir)} && go test .`
+    if (name.endsWith('_test.go')) return { cwd: dir, cmd: 'go test -v .' }
+    if (/^\s*package\s+main\b/m.test(content)) return { cwd: dir, cmd: 'go run .' }
+    return { cwd: dir, cmd: 'go test .' }
   }
 
   if (lang === 'rust') {
     let crate = ''
     for (const d of upFrom(file, root)) if (await has(`${d}/Cargo.toml`)) { crate = d; break }
-    if (!crate) return `cd ${q(dirOf(file))} && rustc ${q(file)} -o /tmp/_ide_out && /tmp/_ide_out`
+    if (!crate) return { cwd: dirOf(file), cmd: `rustc ${arg(file)} -o /tmp/_ide_out && /tmp/_ide_out` }
     const rel = file.slice(crate.length + 1)
     const bin = rel.match(/^src\/bin\/([^/]+?)(?:\.rs|\/main\.rs)$/)
-    if (bin) return `cd ${q(crate)} && cargo run --bin ${bin[1]}`
-    if (rel.startsWith('tests/')) return `cd ${q(crate)} && cargo test --test ${name.replace(/\.rs$/, '')}`
-    if (/\bfn\s+main\s*\(/.test(content) || rel === 'src/main.rs') return `cd ${q(crate)} && cargo run`
-    return `cd ${q(crate)} && cargo test`
+    if (bin) return { cwd: crate, cmd: `cargo run --bin ${bin[1]}` }
+    if (rel.startsWith('tests/')) return { cwd: crate, cmd: `cargo test --test ${name.replace(/\.rs$/, '')}` }
+    if (/\bfn\s+main\s*\(/.test(content) || rel === 'src/main.rs') return { cwd: crate, cmd: 'cargo run' }
+    return { cwd: crate, cmd: 'cargo test' }
   }
 
   if (lang === 'php') {
     // a site (public/index.php): start its server instead of running a page in the console
     for (const d of upFrom(file, root)) {
-      if (await has(`${d}/public/index.php`)) return `cd ${q(d)} && php -S 127.0.0.1:8000 -t public`
+      if (await has(`${d}/public/index.php`)) return { cwd: d, cmd: 'php -S 127.0.0.1:8000 -t public', serve: true }
     }
-    return `cd ${q(dirOf(file))} && php ${q(file)}`
+    return { cwd: dirOf(file), cmd: `php ${arg(file)}` }
   }
 
   const tpl = SIMPLE[lang]
   if (!tpl) return null
-  return `cd ${q(home)} && ${tpl.replace('{file}', q(file))}`
+  return { cwd: home, cmd: tpl.replace('{file}', arg(file)) }
 }

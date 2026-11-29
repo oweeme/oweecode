@@ -77,6 +77,11 @@ Detalle completo en el [CHANGELOG](CHANGELOG.md).
   - opcional: `mise.toml`.
 - Muestra los archivos y los comandos antes de crear nada. La preparación (`.venv` + dependencias, `npm install`, `go mod tidy`, `cargo build`) se ejecuta en la terminal integrada.
 - Si falta el lenguaje, te da el comando para instalarlo.
+- **O en un contenedor (Podman o Docker):**
+  - eliges la versión de la imagen oficial (lista en vivo de Docker Hub) y no instalas el lenguaje;
+  - opcionalmente agregas PostgreSQL, MySQL o Redis;
+  - genera `Containerfile`, `compose.yaml` y `devcontainer.json`;
+  - ▶ Ejecutar y la vista previa corren dentro del contenedor.
 
 ### 💾 Base de datos integrada
 Compatible con **MySQL, MariaDB, PostgreSQL y SQLite** sin instalar nada extra.
@@ -252,15 +257,26 @@ chmod +x OweeCode_*.AppImage
 1. En la pantalla de inicio pulsa **Crear proyecto**, o el botón **+** junto al nombre de la carpeta en el Explorador.
 2. Elige el lenguaje y la plantilla, escribe el nombre y la ubicación.
 3. En **Versión** elige el intérprete o compilador. La lista muestra de dónde viene cada uno (sistema, mise, uv, nvm, rustup…) y cuál está activo. Si no hay ninguno, la ventana muestra el comando para instalarlo: pulsa **Instalar**, espera a que termine en la terminal y vuelve a abrir la ventana.
-4. Opciones:
+4. En **Dónde se ejecuta** elige:
+   - **En esta computadora:** usa lo instalado aquí y es lo más rápido.
+   - **En un contenedor:** necesita Podman (o Docker) con compose; si falta, la ventana da el comando para instalarlo. Eliges:
+     - la **versión de la imagen** (la lista se actualiza desde Docker Hub; ✓ = ya descargada);
+     - los servicios: PostgreSQL (`127.0.0.1:5433`), MySQL (`127.0.0.1:3307`) o Redis (`127.0.0.1:6380`). Usan puertos distintos de los habituales para no chocar con bases de datos ya instaladas. Usuario y contraseña: `app`/`app`, base `app`.
+
+   Comandos del modo contenedor:
+   - `podman compose up`: levanta el servidor.
+   - `podman compose run --rm app bash`: abre una terminal dentro del contenedor.
+   - `podman compose down`: lo detiene.
+   - Si cambias `requirements.txt` o la imagen en `Containerfile`, ejecuta `podman compose build`.
+5. Opciones:
    - crear el `.venv` con uv;
    - gestor de paquetes (npm/pnpm/yarn/bun);
    - módulo de Go;
    - fijar la versión con mise;
    - iniciar Git;
    - preparar ahora.
-5. A la derecha ves los archivos y los comandos que se ejecutarán. Pulsa **Crear proyecto**: se abre la carpeta, el README y el archivo principal, y la terminal prepara el proyecto.
-6. Para ejecutarlo, usa los comandos de la sección *Ejecutar* del README, o **▶** en la vista previa del navegador, que los lee de `.oweecode.json`.
+6. A la derecha ves los archivos y los comandos que se ejecutarán. Pulsa **Crear proyecto**: se abre la carpeta, el README y el archivo principal, y la terminal prepara el proyecto.
+7. Para ejecutarlo, usa los comandos de la sección *Ejecutar* del README, o **▶** en la vista previa del navegador, que los lee de `.oweecode.json`.
 
 ### Editar archivos
 

@@ -663,6 +663,17 @@ export const extraEn = {
   np_php_basic: "public/, controllers and views, works without Composer",
   np_php_api: "JSON API with a small router",
   np_web_static: "index.html, css/, js/ and assets/",
+  npRuntime: "Where it runs",
+  npLocal: "On this computer",
+  npContainer: "In a container",
+  npLocalNote: "Uses the language versions installed here: fastest.",
+  npContainerNote: "Uses an official image with the version you choose: nothing to install but Podman (or Docker). Includes compose.yaml and devcontainer.json.",
+  npNoEngine: "Podman (or Docker) is not installed. Install it with:",
+  npNoCompose: "Compose is missing to start the containers. Install it with:",
+  npImage: "Image version",
+  npPulled: "downloaded",
+  npOtherTag: "or type a tag",
+  npServices: "Databases and services",
 } as const
 
 export const extraEs: Record<keyof typeof extraEn, string> = {
@@ -1325,6 +1336,17 @@ export const extraEs: Record<keyof typeof extraEn, string> = {
   np_php_basic: "public/, controladores y vistas, funciona sin Composer",
   np_php_api: "API JSON con un router pequeño",
   np_web_static: "index.html, css/, js/ y assets/",
+  npRuntime: "Dónde se ejecuta",
+  npLocal: "En esta computadora",
+  npContainer: "En un contenedor",
+  npLocalNote: "Usa las versiones del lenguaje instaladas aquí: lo más rápido.",
+  npContainerNote: "Usa una imagen oficial con la versión que elijas: no hace falta instalar nada salvo Podman (o Docker). Incluye compose.yaml y devcontainer.json.",
+  npNoEngine: "Podman (o Docker) no está instalado. Instálalo con:",
+  npNoCompose: "Falta compose para levantar los contenedores. Instálalo con:",
+  npImage: "Versión de la imagen",
+  npPulled: "descargada",
+  npOtherTag: "o escribe una etiqueta",
+  npServices: "Bases de datos y servicios",
 }
 
 export type ExtraKey = keyof typeof extraEn

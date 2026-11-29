@@ -116,3 +116,61 @@ describe.runIf(!!process.env.OWEE_SCAFFOLD_OUT)('write templates', () => {
     }
   })
 })
+
+describe('container mode', () => {
+  const c = (tag: string, services: any[] = []) => ({ compose: 'podman compose', tag, services })
+  it('python + postgres: Containerfile with the image, compose with the service, run through compose', () => {
+    const p = buildProject({ name: 'Api Ventas', dir: '/d', template: 'py-fastapi', git: true, container: c('3.13-slim', ['postgres']) })
+    const f = (path: string) => p.files.find(x => x.path === path)?.content ?? ''
+    expect(f('Containerfile')).toContain('FROM docker.io/library/python:3.13-slim')
+    expect(f('Containerfile')).toContain('pip install --no-cache-dir -r requirements.txt')
+    expect(f('compose.yaml')).toContain('- .:/app:Z')
+    expect(f('compose.yaml')).toContain('"8000:8000"')
+    expect(f('compose.yaml')).toContain('DATABASE_URL: "postgresql://app:app@postgres:5432/app"')
+    expect(f('compose.yaml')).toContain('image: docker.io/library/postgres:17-alpine')
+    expect(f('compose.yaml')).toContain('uvicorn app.main:app --reload --host 0.0.0.0 --port 8000')
+    expect(f('requirements.txt')).toContain('psycopg[binary]')
+    expect(f('.env.example')).toContain('# DATABASE_URL=postgresql://app:app@127.0.0.1:5433/app')
+    expect(f('pyproject.toml')).toContain('requires-python = ">=3.13"')
+    expect(JSON.parse(f('.devcontainer/devcontainer.json')).service).toBe('app')
+    expect(JSON.parse(f('.oweecode.json')).runtime).toBe('container')
+    expect(p.files.some(x => x.path === '.python-version' || x.path === '.vscode/settings.json')).toBe(false)
+    expect(new Set(p.files.map(x => x.path)).size).toBe(p.files.length)
+    expect(p.setup).toEqual(['git init -q', 'podman compose build'])
+    expect(p.run[0]).toEqual({ label: 'Servidor (contenedor)', command: 'podman compose up', port: 8000 })
+    expect(p.run.map(r => r.command)).toContain('podman compose run --rm app python -m pytest')
+  })
+  it('node, go, rust and php set up inside the container', () => {
+    expect(buildProject({ name: 'w', dir: '/d', template: 'node-vue', container: c('24-slim') }).setup).toEqual(['podman compose build', 'podman compose run --rm app npm install'])
+    const g = buildProject({ name: 'g', dir: '/d', template: 'go-api', container: c('1.27') })
+    expect(g.files.find(f => f.path === 'go.mod')?.content).toContain('go 1.27')
+    expect(g.files.find(f => f.path === 'compose.yaml')?.content).toContain('gomod:/go/pkg/mod')
+    const r = buildProject({ name: 'r', dir: '/d', template: 'rust-bin', container: c('1.99-slim') })
+    expect(r.files.some(f => f.path === 'rust-toolchain.toml')).toBe(false)
+    expect(r.run[0].command).toBe('podman compose run --rm app cargo run')
+    const ph = buildProject({ name: 's', dir: '/d', template: 'php-basic', container: c('8.4-cli', ['mysql']) })
+    expect(ph.files.find(f => f.path === 'Containerfile')?.content).toContain('docker-php-ext-install pdo_mysql')
+    const w = buildProject({ name: 'web', dir: '/d', template: 'web-static', container: c('', ['redis']) })
+    expect(w.files.some(f => f.path === 'Containerfile')).toBe(false)
+    expect(w.files.find(f => f.path === 'compose.yaml')?.content).not.toContain('redis')
+  })
+})
+
+// OWEE_SCAFFOLD_CONTAINER=/dir: container projects to bring up for real
+describe.runIf(!!process.env.OWEE_SCAFFOLD_CONTAINER)('write container templates', () => {
+  it('writes', async () => {
+    const fs = await import('node:fs')
+    const out = process.env.OWEE_SCAFFOLD_CONTAINER!
+    const cases: [string, string, any[]][] = [['py-fastapi', '3.13-slim', ['postgres']], ['py-basic', '3.11-slim', []], ['node-vue', '24-slim', []], ['go-api', '1.27', []], ['rust-bin', '1.99-slim', []], ['php-api', '8.4-cli', ['mysql']], ['web-static', '', []], ['py-django', '3.12-slim', []]]
+    for (const [id, tag, services] of cases) {
+      const dir = `${out}/${id}`
+      const p = buildProject({ name: `c ${id}`, dir, template: id, container: { compose: 'podman compose', tag, services } })
+      for (const f of p.files) {
+        const full = `${dir}/${f.path}`
+        fs.mkdirSync(full.slice(0, full.lastIndexOf('/')), { recursive: true })
+        if (!f.path.endsWith('/')) fs.writeFileSync(full, f.content); else fs.mkdirSync(full, { recursive: true })
+      }
+      fs.writeFileSync(`${dir}/.setup`, p.setup.join('\n'))
+    }
+  })
+})

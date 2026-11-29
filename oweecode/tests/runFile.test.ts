@@ -39,4 +39,16 @@ describe('runCommandFor', () => {
     expect(await runCommandFor({ file: '/n/src/index.js', root: '/n', lang: 'javascript', content: '', has: fs([]) })).toBe(`cd '/n' && node '/n/src/index.js'`)
     expect(await runCommandFor({ file: '/n/a.md', root: '/n', lang: 'markdown', content: '', has: fs([]) })).toBeNull()
   })
+  it('container projects run inside the app service', async () => {
+    const C = '/home/u/Dev/api'
+    const has = fs([`${C}/app/__init__.py`, `${C}/.venv/bin/python`, '/r/Cargo.toml', '/s/public/index.php'])
+    const compose = 'podman compose'
+    expect(await runCommandFor({ file: `${C}/app/main.py`, root: C, lang: 'python', content: '', has, compose })).toBe(`cd '${C}' && podman compose run --rm app python -m app.main`)
+    expect(await runCommandFor({ file: `${C}/tests/test_api.py`, root: C, lang: 'python', content: '', has, compose })).toBe(`cd '${C}' && podman compose run --rm app python -m pytest '/app/tests/test_api.py'`)
+    expect(await runCommandFor({ file: '/g/cmd/server/main.go', root: '/g', lang: 'go', content: 'package main', has, compose })).toBe(`cd '/g' && podman compose run --rm -w '/app/cmd/server' app go run .`)
+    expect(await runCommandFor({ file: '/r/src/main.rs', root: '/r', lang: 'rust', content: 'fn main(){}', has, compose })).toBe(`cd '/r' && podman compose run --rm app cargo run`)
+    expect(await runCommandFor({ file: '/s/src/X.php', root: '/s', lang: 'php', content: '', has, compose })).toBe(`cd '/s' && podman compose up`)
+    // a file outside the project runs on this computer
+    expect(await runCommandFor({ file: '/tmp/x.py', root: C, lang: 'python', content: '', has, compose })).toBe(`cd '/tmp' && python3 '/tmp/x.py'`)
+  })
 })

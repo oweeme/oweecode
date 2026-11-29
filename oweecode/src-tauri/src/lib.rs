@@ -237,6 +237,8 @@ pub fn run() {
             project_doctor,
             scaffold::detect_toolchains,
             scaffold::scaffold_project,
+            scaffold::container_tools,
+            scaffold::container_image_tags,
             list_listening_ports,
             detect_dev_servers,
             static_server_start,

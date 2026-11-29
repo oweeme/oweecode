@@ -17,6 +17,11 @@
   - prepara el proyecto en la terminal: `git init`, `.venv` + dependencias, `npm install`, `go mod tidy` o `cargo build`.
 
   Si falta un lenguaje, la ventana muestra el comando para instalarlo y lo ejecuta en la terminal.
+- **Crear proyecto → En un contenedor (Podman o Docker).** El proyecto corre dentro de una imagen oficial con la versión que elijas. Las versiones salen en vivo de Docker Hub y las imágenes ya descargadas se marcan con ✓. Así no hace falta instalar el lenguaje: por ejemplo Python 3.11 con 3.12 en el sistema, o PHP sin tener PHP.
+  - Se crean `Containerfile`, `compose.yaml` y `.devcontainer/devcontainer.json` (que también abren VS Code, JetBrains y DevPod).
+  - Servicios opcionales: PostgreSQL, MySQL y Redis, con healthchecks para que la app espere a que la base de datos esté lista. Se agregan sus librerías (`psycopg`, `pymysql`, `pg`, `mysql2`, `redis`) y las direcciones en `.env.example`.
+  - El código queda en la carpeta y se monta en `/app`. Con Podman sin root, los archivos que crea el contenedor siguen siendo tuyos.
+  - **▶ Ejecutar** corre el archivo dentro del contenedor (`podman compose run --rm app …`), y la vista previa usa `podman compose up`.
 - **▶ Ejecutar archivo** ahora respeta el proyecto. Primero entra en su carpeta, aunque la terminal esté en otro proyecto, y luego:
   - Python: usa el `.venv` y corre los archivos de un paquete como módulo (`python -m app.main`). Antes fallaba con `ModuleNotFoundError: No module named 'app'`. Las pruebas `test_*.py` se corren con pytest.
   - Go: `go run .` en un `package main`.

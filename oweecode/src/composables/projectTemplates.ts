@@ -55,11 +55,15 @@ export interface ProjectOptions {
   module?: string
   /** a version manager to pin the version with (writes mise.toml when 'mise') */
   mise?: boolean
+  /** run inside a container (Podman/Docker) with this image tag instead of the local toolchain */
+  container?: ContainerOptions | null
 }
 
 export interface NewFile { path: string; content: string; exec?: boolean }
 export interface RunCmd { label: string; command: string; port?: number }
 export interface ProjectPlan { files: NewFile[]; setup: string[]; run: RunCmd[]; open: string; warnings: string[] }
+
+import { containerize, imageOf, serviceDeps, tagVersion, type ContainerOptions } from './projectContainer'
 
 // ── names ──────────────────────────────────────────────────────────────────
 /** "Mi Tienda 2" -> "mi-tienda-2": folder, npm, crate and module names. */
@@ -432,6 +436,7 @@ export function buildProject(o: ProjectOptions, toolchain?: Toolchain | null): P
   if (!t) throw new Error(`Plantilla desconocida: ${o.template}`)
   const title = o.name.trim() || 'Proyecto'
   const tools = toolchain?.tools ?? []
+  if (o.container) return buildContainerProject(o, t, title)
   const b = t.lang === 'python' ? python(o, t, title)
     : t.lang === 'node' ? node(o, t, title)
       : t.lang === 'go' ? go(o, t)
@@ -460,6 +465,45 @@ export function buildProject(o: ProjectOptions, toolchain?: Toolchain | null): P
   const withReadme = [...files, { path: 'README.md', content: '' }]
   files.push({ path: 'README.md', content: readme(title, lang, b.desc, run, setup.filter(s => s !== '. .venv/bin/activate' && s !== 'mise trust -q'), fileTree(withReadme.filter(f => !f.path.startsWith('.') || f.path === '.env.example'))) })
   return { files, setup, run, open: b.open, warnings: b.warnings }
+}
+
+/** Container mode: the language template's files (with the image's version), plus Containerfile, compose.yaml… */
+function buildContainerProject(o: ProjectOptions, t: TemplateDef, title: string): ProjectPlan {
+  const c = o.container!
+  const ver = tagVersion(c.tag)
+  const pseudo: ToolVersion | null = t.lang === 'web' || !ver ? null : { version: ver, path: '', source: 'container', venv: true, active: true }
+  const b = t.lang === 'python' ? python({ ...o, version: pseudo, install: false, uv: false }, t, title)
+    : t.lang === 'node' ? node({ ...o, version: pseudo, install: false, pm: 'npm' }, t, title)
+      : t.lang === 'go' ? go({ ...o, version: pseudo, install: false }, t)
+        : t.lang === 'rust' ? rust({ ...o, version: pseudo, install: false }, t)
+          : t.lang === 'php' ? php({ ...o, version: pseudo, install: false }, t, title, false)
+            : web(o, t, title)
+  // drop what only makes sense with a local toolchain
+  const files = b.files.filter(f => !['.vscode/settings.json', '.python-version', '.nvmrc'].includes(f.path))
+  const extra = serviceDeps(t.lang, c.services)
+  if (extra.length) {
+    const req = files.find(f => f.path === 'requirements.txt')
+    if (req) req.content += extra.join('\n') + '\n'
+    const pkg = files.find(f => f.path === 'package.json')
+    if (pkg) {
+      const j = JSON.parse(pkg.content)
+      j.dependencies = { ...(j.dependencies ?? {}), ...Object.fromEntries(extra.map(d => [d, 'latest'])) }
+      pkg.content = JSON.stringify(j, null, 2) + '\n'
+    }
+  }
+  const k = containerize({ name: title, slug: slug(o.name), template: t.id, lang: t.lang, git: o.git, install: o.install }, c)
+  for (const f of k.files) {
+    const same = files.find(x => x.path === f.path)
+    if (same) same.content += '\n' + f.content   // e.g. .env.example of the template + the services'
+    else files.push(f)
+  }
+  files.push({ path: '.gitignore', content: GITIGNORE[t.lang] })
+  const image = imageOf(t.lang, c.tag)
+  files.push({ path: '.oweecode.json', content: JSON.stringify({ template: t.id, language: t.lang, runtime: 'container', compose: c.compose, image, services: c.services, run: k.run }, null, 2) + '\n' })
+  const desc = `${b.desc}\n\nCorre dentro de un contenedor (\`${image}\`): no hace falta instalar ${LANGS.find(l => l.id === t.lang)!.name} en tu computadora, solo Podman (o Docker) con compose. El código está en esta carpeta y se monta en el contenedor, así que lo editas como siempre. Para otra versión cambia la imagen en \`Containerfile\` y ejecuta \`${c.compose} build\`.${c.services.length && t.lang !== 'web' ? `\n\nServicios: ${c.services.join(', ')} (las direcciones están en \`.env.example\`).` : ''}`
+  const withReadme = [...files, { path: 'README.md', content: '' }]
+  files.push({ path: 'README.md', content: readme(title, `${LANGS.find(l => l.id === t.lang)!.name} · ${image}`, desc, k.run, k.setup, fileTree(withReadme.filter(f => !f.path.startsWith('.') || f.path === '.env.example'))) })
+  return { files, setup: k.setup, run: k.run, open: b.open, warnings: [] }
 }
 
 /** One terminal line that goes to the new folder and runs the setup, stopping at the first failure. */

@@ -320,7 +320,11 @@ async function runFile() {
   if (!tab || !canRun.value) return
   await store.saveActiveFile()
   const cache = new Map<string, Set<string>>()
-  const cmd = await runCommandFor({ file: tab.path, root: store.state.rootPath, lang: tab.language, content: tab.content, has: p => pathExists(p, cache) })
+  const root = store.state.rootPath
+  // projects created in container mode run inside their compose service
+  let compose = ''
+  try { const j = JSON.parse(await invoke<string>('open_file', { path: `${root}/.oweecode.json` })); if (j.runtime === 'container') compose = String(j.compose || 'podman compose') } catch { /* not an OweeCode project */ }
+  const cmd = await runCommandFor({ file: tab.path, root, lang: tab.language, content: tab.content, has: p => pathExists(p, cache), compose })
   if (!cmd) return
   openPanel()
   await new Promise(r => setTimeout(r, 120))
