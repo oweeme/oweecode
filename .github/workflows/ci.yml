@@ -32,7 +32,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Rust pinned: sqlx 0.7 no longer compiles with newer stable releases (rust-lang/rust#148922)
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: oweecode/src-tauri -> target

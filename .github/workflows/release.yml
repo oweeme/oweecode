@@ -35,8 +35,12 @@ jobs:
           cache: npm
           cache-dependency-path: oweecode/package-lock.json
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      # Rust pinned: sqlx 0.7 no longer compiles with the type-inference changes of newer stable
+      # releases (rust-lang/rust#148922). Raise it after moving to sqlx 0.8.
+      - name: Setup Rust 1.99
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
