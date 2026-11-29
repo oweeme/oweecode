@@ -1,6 +1,6 @@
 # Changelog
 
-## Sin publicar
+## 1.7.0 — 2026-11-29
 
 ### Novedades
 - **Crear proyecto** (pantalla de inicio y botón **+** del Explorador). Hay 17 plantillas con su estructura de carpetas, README, `.gitignore` y pruebas:

@@ -26,6 +26,15 @@ A diferencia de editores pesados que consumen gigabytes de RAM, OweeCode es **li
 
 ---
 
+## Novedades de la 1.7.0
+
+- 🆕 **Crear proyecto:** 18 plantillas (Python, Tkinter, FastAPI, Flask, Django, Node, Express, Vue, Quasar, React, Go, Rust, Axum, PHP, HTML) con carpetas, README y pruebas, usando la versión del lenguaje que tengas instalada (sistema, mise, uv, pyenv, nvm, rustup…) y su `.venv`.
+- 📦 **O en un contenedor (Podman o Docker):** cualquier versión de la imagen oficial sin instalar el lenguaje, con PostgreSQL, MySQL o Redis y el código de conexión listo.
+- 🐳 **Panel de Contenedores con proyectos compose:** levantar, detener, reconstruir, logs, terminal y puertos de todo el grupo con un clic.
+- 🔀 **Flujos → Funciones y llamadas:** qué función llama a cuál en todo el proyecto, del frontend al backend, con explicación por IA.
+- 🎨 **Diseño:** una pestaña por archivo que conserva su estado, editor de código propio, ramas `v-if`, textos reales de i18n y vista previa real.
+- ▶ **Ejecutar archivo** según el proyecto (`.venv`, `python -m`, `go run .`, `cargo`, contenedor).
+
 ## Novedades de la 1.6.0
 
 - 💬 **Chat de equipo de Oweeme dentro del editor:** salas por proyecto o repositorio, con la sala de tu repositorio abierta sola.
